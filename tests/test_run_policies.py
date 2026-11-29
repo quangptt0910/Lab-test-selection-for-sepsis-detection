@@ -223,3 +223,93 @@ def test_a_partial_source_run_is_marked_in_the_log_row() -> None:
         source_run="src",
     )
     assert PARTIAL_NOTE in row and "0.800 (1 of 4)" in row
+
+
+# --- The VoI policy (M6-2) ------------------------------------------------------------------------
+
+VOI_TARGETS = yaml.safe_load(Path("configs/voi.yaml").read_text(encoding="utf-8"))
+VOI_POLICY = yaml.safe_load(Path("configs/voi_policy.yaml").read_text(encoding="utf-8"))
+
+
+def _voi_project(toy: dict, *, build_features: bool = True) -> Path:  # noqa: F811
+    import sepsis.labels.build_voi as targets_cli
+    import sepsis.labels.build_voi_features as features_cli
+
+    source = _source(toy, ["A_to_B", "B_to_A", "mix"])
+    targets = toy["root"] / "voi.yaml"
+    targets.write_text(
+        yaml.safe_dump({**VOI_TARGETS, "source_run": source, "chunk_patients": 7}),
+        encoding="utf-8",
+    )
+    assert targets_cli.main([str(targets)], root=toy["root"], git_check=CLEAN) == 0
+    if build_features:
+        assert features_cli.main([str(targets)], root=toy["root"], git_check=CLEAN) == 0
+    small = {"n_estimators": 5, "num_leaves": 4, "min_child_samples": 2}
+    policy = toy["root"] / "voi_policy.yaml"
+    policy.write_text(
+        yaml.safe_dump({**VOI_POLICY, "classifier": small, "regressor": small}), encoding="utf-8"
+    )
+    path = toy["root"] / "replay_voi.yaml"
+    body = {
+        "source_run": source,
+        "policies": {"VOI": "r-voi-t"},
+        "voi": {"targets_config": str(targets), "policy_config": str(policy), "lambda": 0.0},
+        "note": "screening",
+    }
+    path.write_text(yaml.safe_dump(body), encoding="utf-8")
+    return path
+
+
+def test_a_voi_config_needs_its_voi_block_and_only_then() -> None:
+    with pytest.raises(ValueError, match="voi"):
+        cli.check_replay_config(
+            {"source_run": "s", "policies": {"VOI": "r-voi"}, "note": ""}, Path("x.yaml")
+        )
+    with pytest.raises(ValueError, match="voi"):
+        cli.check_replay_config(
+            {
+                "source_run": "s",
+                "policies": {"NONE": "r-none"},
+                "voi": {"targets_config": "a", "policy_config": "b", "lambda": 0.0},
+                "note": "",
+            },
+            Path("x.yaml"),
+        )
+    with pytest.raises(ValueError, match="lambda"):
+        cli.check_replay_config(
+            {
+                "source_run": "s",
+                "policies": {"VOI": "r-voi"},
+                "voi": {"targets_config": "a", "policy_config": "b", "lambda": -1.0},
+                "note": "",
+            },
+            Path("x.yaml"),
+        )
+
+
+@pytest.mark.slow
+def test_the_voi_policy_replays_every_setup_and_logs_one_row(toy, capsys) -> None:  # noqa: F811
+    config = _voi_project(toy)
+    assert _run(toy, config) == 0
+    folder = _runs(toy) / "r-voi-t"
+    assert (folder / "voi_check.json").exists()
+    check = json.loads((folder / "voi_check.json").read_text(encoding="utf-8"))
+    assert {row["setup"] for row in check} == {"A_to_B", "B_to_A", "mix"}
+    assert {row["outer_fold"] for row in check if row["setup"] == "mix"} == set(range(5))
+    for setup in SETUP_KEYS:
+        requests = pd.read_parquet(folder / setup / "requests.parquet")
+        assert (requests.groupby(["patient_id", "hour"]).size() <= 1).all()
+    assert "r-voi-t" in logged_ids(_log(toy))
+    meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+    assert meta["policy"] == "VOI" and meta["voi"]["lambda"] == 0.0
+
+
+def test_a_voi_run_refuses_missing_feature_rows(toy, monkeypatch) -> None:  # noqa: F811
+    import sepsis.labels.build_voi_features as features_cli
+
+    config = _voi_project(toy, build_features=False)
+    # The toy cache is shared across tests: point the loader at a key nobody built.
+    monkeypatch.setattr(features_cli, "feature_key", lambda key: "feat-never-built")
+    with pytest.raises(RunRefusedError, match="build_voi_features"):
+        _run(toy, config)
+    assert not (_runs(toy) / "r-voi-t.partial").exists()

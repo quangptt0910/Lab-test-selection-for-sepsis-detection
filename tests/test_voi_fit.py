@@ -1,0 +1,178 @@
+"""Fitting the VoI models (M6-2, ADR-0011): training rows per setup and outer fold, the config,
+and the learnability check. Hand-built tables only."""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from sepsis.data.panels import PANEL_NAMES
+from sepsis.replay.voi_fit import (
+    fit_voi_models,
+    learnability,
+    load_voi_policy_config,
+    training_rows,
+)
+
+RAW = {
+    "device": "cpu",
+    "target": "gain_h12",
+    "cooldown_rows": 12,
+    "seed": 0,
+    "classifier": {"n_estimators": 5, "num_leaves": 4, "min_child_samples": 2},
+    "regressor": {"n_estimators": 5, "num_leaves": 4, "min_child_samples": 2},
+    "learnability": {"top_share": 0.1},
+    "provenance": "project_assumption",
+}
+
+
+def _targets(setup: str, patients: list[str], outer: list[int | None]) -> pd.DataFrame:
+    rows = []
+    for k in outer:
+        for pid in patients:
+            for t in (0, 12):
+                for panel in PANEL_NAMES:
+                    rows.append(
+                        {
+                            "setup": setup,
+                            "outer_fold": k,
+                            "inner_fold": 0,
+                            "patient_id": pid,
+                            "t": t,
+                            "panel": panel,
+                            "available": 1,
+                            "gain_h12": 0.01 * (k or 0),
+                        }
+                    )
+    table = pd.DataFrame(rows)
+    table["outer_fold"] = table["outer_fold"].astype("Int64")
+    return table
+
+
+def _features(patients: list[str]) -> pd.DataFrame:
+    rows = [
+        {"patient_id": pid, "t": t, "panel": panel, "f": float(i)}
+        for i, pid in enumerate(patients)
+        for t in (0, 12)
+        for panel in PANEL_NAMES
+    ]
+    return pd.DataFrame(rows)
+
+
+# --- Config ---------------------------------------------------------------------------------------
+
+
+def test_the_config_is_checked() -> None:
+    cfg = load_voi_policy_config(RAW)
+    assert cfg.target == "gain_h12" and cfg.cooldown_rows == 12 and cfg.top_share == 0.1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"device": "gpu"},  # no GPU build on this machine (ADR-0011)
+        {"target": "sepsis_label"},
+        {"cooldown_rows": -1},
+        {"classifier": {"seed": 3}},  # the seed comes from `seed`
+        {"regressor": {"deterministic": False}},
+        {"learnability": {"top_share": 1.5}},
+        {"extra": 1},
+    ],
+)
+def test_a_bad_config_is_refused(change: dict) -> None:
+    with pytest.raises(ValueError):
+        load_voi_policy_config(RAW | change)
+
+
+# --- Training rows --------------------------------------------------------------------------------
+
+
+def test_a_cross_hospital_setup_trains_on_all_its_rows() -> None:
+    targets = _targets("A_to_B", ["A_1", "A_2"], [None])
+    rows = training_rows(targets, _features(["A_1", "A_2"]), outer_fold=None)
+    assert len(rows) == len(targets)
+    assert {"available", "gain_h12", "f"} <= set(rows.columns)
+
+
+def test_mix_fold_k_trains_only_on_its_own_rows() -> None:
+    patients = ["A_1", "A_2", "B_1"]
+    targets = _targets("mix", patients, [0, 1, 2])
+    rows = training_rows(targets, _features(patients), outer_fold=1)
+    assert (rows["outer_fold"] == 1).all()
+    assert len(rows) == len(targets) // 3
+    assert np.allclose(rows["gain_h12"], 0.01)
+
+
+def test_mix_needs_an_outer_fold_and_cross_hospital_refuses_one() -> None:
+    mix = _targets("mix", ["A_1"], [0])
+    with pytest.raises(ValueError, match="outer fold"):
+        training_rows(mix, _features(["A_1"]), outer_fold=None)
+    cross = _targets("A_to_B", ["A_1"], [None])
+    with pytest.raises(ValueError, match="outer fold"):
+        training_rows(cross, _features(["A_1"]), outer_fold=0)
+
+
+def test_a_target_row_without_its_feature_row_is_refused() -> None:
+    targets = _targets("A_to_B", ["A_1", "A_2"], [None])
+    with pytest.raises(ValueError, match="feature"):
+        training_rows(targets, _features(["A_1"]), outer_fold=None)
+
+
+def test_scored_patients_are_never_in_the_training_rows() -> None:
+    targets = _targets("A_to_B", ["A_1", "A_2"], [None])
+    rows = training_rows(targets, _features(["A_1", "A_2"]), outer_fold=None, scored={"B_1"})
+    assert set(rows["patient_id"]) == {"A_1", "A_2"}
+    with pytest.raises(ValueError, match="scored"):
+        training_rows(targets, _features(["A_1", "A_2"]), outer_fold=None, scored={"A_2"})
+
+
+# --- Fit and learnability -------------------------------------------------------------------------
+
+
+def _learnable(n: int = 600, seed: int = 0) -> tuple[pd.DataFrame, pd.Series]:
+    """One panel's rows where the gain follows feature `f` (learnable) and `noise` is noise."""
+    rng = np.random.default_rng(seed)
+    pid = [f"A_{i // 2}" for i in range(n)]
+    f = rng.normal(size=n)
+    gain = np.where(f > 1.0, 0.2, 0.0) + rng.normal(0, 0.001, n)
+    rows = pd.DataFrame(
+        {
+            "patient_id": pid,
+            "t": [12 * (i % 2) for i in range(n)],
+            "panel": "LACTATE",
+            "available": 1,
+            "gain_h12": gain,
+            "f": f,
+            "noise": rng.normal(size=n),
+        }
+    )
+    folds = pd.Series({p: int(p.split("_")[1]) % 5 for p in set(pid)}, name="fold")
+    return rows, folds
+
+
+def test_fit_gives_one_model_per_panel() -> None:
+    rows, _ = _learnable()
+    every = pd.concat([rows.assign(panel=p) for p in PANEL_NAMES], ignore_index=True)
+    models = fit_voi_models(every, ["f", "noise"], load_voi_policy_config(RAW))
+    assert set(models) == set(PANEL_NAMES)
+    X = every.loc[every["panel"] == "LACTATE", ["f", "noise"]]
+    assert (
+        models["LACTATE"].voi(X[X["f"] > 1.5]).mean() > models["LACTATE"].voi(X[X["f"] < 0]).mean()
+    )
+
+
+def test_learnability_finds_a_learnable_gain_and_flags_noise() -> None:
+    rows, folds = _learnable()
+    cfg = load_voi_policy_config(
+        RAW | {"regressor": {"n_estimators": 30, "num_leaves": 4, "min_child_samples": 5}}
+    )
+    good = learnability(rows, folds, ["f"], cfg)
+    assert good.loc[good["panel"] == "LACTATE", "learnable"].item()
+    noise = rows.assign(gain_h12=np.random.default_rng(1).normal(0, 0.01, len(rows)))
+    bad = learnability(noise, folds, ["noise"], cfg)
+    row = bad[bad["panel"] == "LACTATE"].iloc[0]
+    assert (
+        row["top_mean"] - row["mean"]
+        < good.loc[good["panel"] == "LACTATE", "top_mean"].item()
+        - good.loc[good["panel"] == "LACTATE", "mean"].item()
+    )
+    assert set(good.columns) >= {"panel", "rows", "mean", "top_mean", "learnable"}

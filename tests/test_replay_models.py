@@ -114,3 +114,18 @@ def test_replay_setup_uses_the_models_it_is_given(run) -> None:
     swapped = [dataclasses.replace(m, model=Constant()) for m in models]
     result = replay_setup(run_dir, "A_to_B", AllPolicy(), dev=dev, models=swapped)
     assert result.predictions["score"].eq(42.0).all()
+
+
+def test_replay_setup_builds_one_policy_per_fold_model_from_a_factory(run) -> None:
+    run_dir, dev = run
+    models = replay_models(run_dir, "B_to_A", dev=dev)
+    seen = []
+
+    def factory(item):
+        seen.append(item)
+        return AllPolicy()
+
+    by_factory = replay_setup(run_dir, "B_to_A", factory, dev=dev, models=models)
+    direct = replay_setup(run_dir, "B_to_A", AllPolicy(), dev=dev, models=models)
+    assert seen == list(models)  # one fresh policy per fold model, given that model
+    pd.testing.assert_frame_equal(by_factory.predictions, direct.predictions)

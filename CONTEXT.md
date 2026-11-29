@@ -44,7 +44,12 @@ Shared vocabulary for code, docs, tickets and prompts. If a term changes, change
 - **Decision row**: a row t that gets VoI targets: every 12 rows per patient from a seeded offset, t ≤ n − 2.
 - **Available (panel)**: the record has a value of the panel in its look-back window ending at the decision row, so a request would reveal something. Where not available the gain is NaN in the target table (its replay value is exactly 0) and kept apart from the gain (ADR-0010 §4).
 - **Panel cost**: the relative cost of one request of a panel (`configs/voi.yaml`, all 1 for now, `project_assumption`); M6-3 sweeps a scale over them.
-- **WAIT**: no panel's VoI exceeds its cost.
+- **VoI model**: per panel P, VoI_P(x) = P(available | x) × E[gain_h12 | available, x]: a LightGBM classifier on every decision row and a regressor on the available ones. x is the feature row at the decision row of P's *without* view (`sepsis.labels.voi_features`). Fitted inside a replay run on that setup's training side only (mix fold k: target rows with `outer_fold == k`), never saved (`sepsis.replay.voi_fit`, ADR-0011).
+- **λ (lambda)**: the price of one order in utility points: the VoI policy orders P only if VoI_P > λ × cost_P. Set per replay config; M6-3 sweeps it and freezes one on the training side.
+- **VoI policy**: each hour, per patient, the eligible panel with the largest VoI_P − λ × cost_P if that is above 0, else WAIT; at most one panel (`select_action`, ties in panel order; `sepsis.action.voi`).
+- **Eligible (panel)**: the view shows no value of P recorded in its look-back window at t (the state the VoI targets assume), and the policy's own last request of P is at least `cooldown_rows` rows ago (`configs/voi_policy.yaml`).
+- **Learnability check**: per panel and fit, out of fold over the stored folds of the training side: is the mean true value (gain where available, 0 where not) of the top 10% of rows by predicted VoI above the panel's mean? Reported in `voi_check.json`, never a gate.
+- **WAIT**: no eligible panel's VoI exceeds its cost.
 - **B0–B3**: baseline ladder, registered in `sepsis.risk.base.MODELS`. B0 `rule_score`: a fixed weighted sum of SIRS count and PartialSOFA with a tuned threshold. B1 `logistic`: logistic regression on `sepsis_label` with the ADR-0005 fills, score = log-odds. B2 `lightgbm_regressor`: LightGBM on U1 − U0. B3: B2 + signatures.
 
 - **Feature block**: a named group of feature columns in `configs/features.yaml` (`core` on, `extras` and `signatures` off by default), built by one entry of `BLOCKS` in `sepsis.features.builder`. An experiment picks blocks by name: `hand_crafted` for `core`/`extras`, `signatures` for the signature blocks.

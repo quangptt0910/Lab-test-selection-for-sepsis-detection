@@ -11,6 +11,10 @@ Then the M5 check, which is hard: ALL must reproduce the source run's scored pre
 utilities exactly, NONE must request nothing, and AS_RECORDED must predict exactly like ALL. If
 anything fails, the CLI exits non-zero, the folders stay `.partial` and no LOG row is written.
 Otherwise the folders are renamed and one LOG row per policy is appended (ADR-0008, ADR-0009).
+
+The VoI policy (M6-2, ADR-0011) needs a `voi` block: the VoI target config, the VoI policy config
+and lambda. Its models are fitted per setup and mix fold on that fit's training side only (the
+cached targets and feature rows); the learnability check of every fit goes to `voi_check.json`.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ import pandas as pd
 
 from sepsis.action.baselines import AllPolicy, NonePolicy
 from sepsis.action.policy import Policy
+from sepsis.action.voi import VoiPolicy
 from sepsis.config import EVAL_CONFIG, load_yaml
 from sepsis.eval import run_experiment
 from sepsis.eval.refit import load_run
@@ -45,10 +50,19 @@ from sepsis.eval.run_experiment import (
 from sepsis.eval.runner import PARTIAL_NOTE, RESULT_NAMES, _cell
 from sepsis.eval.scorer import scorer_sha256
 from sepsis.eval.tables import KEYS
+from sepsis.labels.build_voi_features import VoiInputs, load_voi_inputs
+from sepsis.labels.voi import load_voi_config
 from sepsis.replay.baselines import AsRecordedPolicy
 from sepsis.replay.engine import ReplayResult
-from sepsis.replay.models import replay_models, replay_setup, score_replay
+from sepsis.replay.models import ReplayModel, replay_models, replay_setup, score_replay
 from sepsis.replay.reveal import REVEALED
+from sepsis.replay.voi_fit import (
+    VoiPolicyConfig,
+    fit_voi_models,
+    learnability,
+    load_voi_policy_config,
+    training_rows,
+)
 
 # Policy name -> factory taking the panels config.
 POLICIES: dict[str, Callable[[Mapping[str, Any]], Policy]] = {
@@ -57,15 +71,35 @@ POLICIES: dict[str, Callable[[Mapping[str, Any]], Policy]] = {
     "AS_RECORDED": lambda panels: AsRecordedPolicy(panels),
 }
 CONFIG_KEYS = {"source_run", "policies", "note"}
+VOI = "VOI"  # fitted per setup and fold, so not a POLICIES factory
+VOI_KEYS = {"targets_config", "policy_config", "lambda"}
 SCORE_KEYS = ("A_to_B", "B_to_A", "mix_A", "mix_B")  # the LOG's four results, in order
 ATOL = 1e-9
 
 
 def load_replay_config(path: Path) -> dict[str, Any]:
-    """The replay config, checked: `source_run`, `policies` (name -> new id) and `note`."""
-    cfg = load_yaml(path)
-    if not isinstance(cfg, dict) or set(cfg) != CONFIG_KEYS:
-        raise ValueError(f"{path}: the replay config needs exactly the keys {sorted(CONFIG_KEYS)}")
+    """The replay config, checked: `source_run`, `policies` (name -> new id), `note`, and the
+    `voi` block exactly when the VOI policy is replayed."""
+    return check_replay_config(load_yaml(path), path)
+
+
+def check_replay_config(cfg: Any, path: Path) -> dict[str, Any]:
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{path}: the replay config must be a mapping")
+    voi = VOI in (cfg.get("policies") or {})
+    wanted = CONFIG_KEYS | ({"voi"} if voi else set())
+    if set(cfg) != wanted:
+        raise ValueError(
+            f"{path}: the replay config needs exactly the keys {sorted(wanted)} "
+            "(the voi block only with the VOI policy)"
+        )
+    if voi:
+        block = cfg["voi"]
+        if not isinstance(block, dict) or set(block) != VOI_KEYS:
+            raise ValueError(f"{path}: voi needs exactly the keys {sorted(VOI_KEYS)}")
+        lam = block["lambda"]
+        if isinstance(lam, bool) or not isinstance(lam, int | float) or lam < 0:
+            raise ValueError(f"{path}: voi.lambda must be a number >= 0, got {lam!r}")
     policies = cfg["policies"]
     if not isinstance(policies, dict) or not policies:
         raise ValueError(f"{path}: `policies` maps policy names to new run ids")
@@ -175,6 +209,46 @@ def _write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=1, default=str), encoding="utf-8")
 
 
+def voi_policy_factory(
+    inputs: VoiInputs,
+    cfg: VoiPolicyConfig,
+    *,
+    costs: Mapping[str, float],
+    lam: float,
+    panels: Mapping[str, Any],
+    folds: pd.Series,
+    checks: list[dict[str, Any]],
+) -> Callable[[ReplayModel], VoiPolicy]:
+    """For each fold model of a setup: fit the VoI models on that fit's training rows (never its
+    scored patients), record the learnability check, and return a fresh VoI policy."""
+
+    def build(item: ReplayModel) -> VoiPolicy:
+        rows = training_rows(
+            inputs.targets[item.setup],
+            inputs.features,
+            outer_fold=item.outer_fold,
+            scored=item.scored_ids,
+        )
+        print(
+            f"[replay] {item.setup} outer {item.outer_fold}: fitting VoI models on "
+            f"{rows['patient_id'].nunique()} patients ...",
+            flush=True,
+        )
+        report = learnability(rows, folds, inputs.feature_columns, cfg)
+        for row in report.to_dict("records"):
+            checks.append({"setup": item.setup, "outer_fold": item.outer_fold, **row})
+        return VoiPolicy(
+            fit_voi_models(rows, inputs.feature_columns, cfg),
+            costs=costs,
+            lam=lam,
+            cooldown_rows=cfg.cooldown_rows,
+            panels_config=panels,
+            feature_columns=inputs.feature_columns,
+        )
+
+    return build
+
+
 def main(
     argv: list[str] | None = None, *, root: Path = Path("."), git_check: GitCheck = git_state
 ) -> int:
@@ -188,9 +262,14 @@ def main(
 
     # 1. Refuse runs that must not start, before any computation.
     cfg = load_replay_config(args.config)
-    unknown = sorted(set(cfg["policies"]) - set(POLICIES))
+    known = sorted({*POLICIES, VOI})
+    unknown = sorted(set(cfg["policies"]) - set(known))
     if unknown:
-        raise RunRefusedError(f"unknown policies {unknown}; known: {sorted(POLICIES)}")
+        raise RunRefusedError(f"unknown policies {unknown}; known: {known}")
+    voi_cfg = None
+    if VOI in cfg["policies"]:
+        voi_cfg = load_voi_policy_config(load_yaml(Path(cfg["voi"]["policy_config"])))
+        costs = load_voi_config(load_yaml(Path(cfg["voi"]["targets_config"]))).costs
     if "AS_RECORDED" in cfg["policies"] and "ALL" not in cfg["policies"]:
         raise RunRefusedError("the M5 check compares AS_RECORDED with ALL; run both")
     log_path = root / LOG_PATH
@@ -215,6 +294,10 @@ def main(
     source_cfg, _ = load_run(source_dir)
     dev = run_experiment.load_dev_tables(source_cfg)
     panels = dev.settings.panels
+    voi_inputs = None
+    voi_checks: list[dict[str, Any]] = []
+    if voi_cfg is not None:
+        voi_inputs = load_voi_inputs(Path(cfg["voi"]["targets_config"]), source_dir, dev)
     results: dict[str, dict[str, ReplayResult]] = {name: {} for name in ids}
     seconds: dict[str, float] = dict.fromkeys(ids, 0.0)
     for setup in source_cfg["split"]["setups"]:
@@ -223,9 +306,20 @@ def main(
         for name in ids:
             print(f"[replay] {setup}: {name} ...", flush=True)
             t0 = time.perf_counter()
-            results[name][setup] = replay_setup(
-                source_dir, setup, POLICIES[name](panels), dev=dev, models=models
-            )
+            if name == VOI:
+                assert voi_cfg is not None and voi_inputs is not None
+                policy: Any = voi_policy_factory(
+                    voi_inputs,
+                    voi_cfg,
+                    costs=costs,
+                    lam=float(cfg["voi"]["lambda"]),
+                    panels=panels,
+                    folds=dev.split.set_index("patient_id")["fold"],
+                    checks=voi_checks,
+                )
+            else:
+                policy = POLICIES[name](panels)
+            results[name][setup] = replay_setup(source_dir, setup, policy, dev=dev, models=models)
             seconds[name] += time.perf_counter() - t0
 
     # 3. Score and write each policy's run folder as <id>.partial.
@@ -253,6 +347,8 @@ def main(
             result.predictions.to_parquet(partial / setup / "predictions.parquet", index=False)
             result.requests.to_parquet(partial / setup / "requests.parquet", index=False)
         _write_json(partial / "scores.json", scores[name])
+        if name == VOI:
+            _write_json(partial / "voi_check.json", voi_checks)
         _write_json(
             partial / "meta.json",
             {
@@ -266,11 +362,14 @@ def main(
                 "scorer_sha256": scorer_sha256(Path(eval_config["scorer"]["path"])),
                 "versions": run_experiment._versions(),
                 "replay_seconds": round(seconds[name], 1),
+                **({"voi": dict(cfg["voi"])} if name == VOI else {}),
                 "wall_seconds": round(time.perf_counter() - started, 1),
             },
         )
         partials[name] = partial
     print(json.dumps(scores, indent=1))
+    if voi_checks:
+        print(pd.DataFrame(voi_checks).to_string(index=False))
 
     # 4. The hard M5 check: on failure, no LOG row and the folders stay .partial.
     failures = m5_check(results, scores, source_dir)

@@ -10,7 +10,7 @@ The threshold is the run's frozen one (`<run>/<setup>/thresholds.json`), never r
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -80,15 +80,23 @@ def replay_models(
     return models
 
 
+def _is_factory(policy: object) -> bool:
+    """A policy has `decide`; anything else callable is a factory of policies."""
+    return callable(policy) and not hasattr(policy, "decide")
+
+
 def replay_setup(
     run_dir: Path,
     setup: str,
-    policy: Policy,
+    policy: Policy | Callable[[ReplayModel], Policy],
     *,
     dev: run_experiment.DevData | None = None,
     models: Sequence[ReplayModel] | None = None,
 ) -> ReplayResult:
     """Replay every scored patient of `setup` under `policy`, each with its own fold's model.
+
+    `policy` is one policy for every fold, or a factory called with each fold's `ReplayModel`
+    that returns a fresh policy for that fold (the VoI policy has one fit per fold, M6-2).
 
     `models` (from `replay_models`) skips the refit, so several policies share one set of models.
     """
@@ -106,7 +114,7 @@ def replay_setup(
                 hours,
                 model=item.model,
                 threshold=item.threshold,
-                policy=policy,
+                policy=policy(item) if _is_factory(policy) else policy,
                 features_config=features,
                 feature_columns=dev.tables.feature_columns,
                 panels_config=settings.panels,

@@ -1,0 +1,57 @@
+# ADR-0011: VoI models and the VoI policy
+
+Status: accepted (M6-2). The code is in:
+- `sepsis.labels.voi_features` and the CLI `sepsis.labels.build_voi_features` (model inputs);
+- `sepsis.action.voi` (the models' interface, the action rule and the policy);
+- `sepsis.replay.voi_fit` (training rows, fitting, learnability);
+- the `VOI` path of `sepsis.replay.run_policies`.
+
+The settings are in `configs/voi_policy.yaml` and `configs/replay_voi.yaml`.
+
+## Context
+M6-1 (ADR-0010) built the VoI targets. For each decision row t and panel P they give:
+- `available` (the record has a P value in P's look-back window);
+- the gain of one request (`gain_h12`), on each setup's training side, scored out-of-fold.
+
+M6-2 turns them into a policy that orders a panel or WAITs, replayed through the M5 interface (ADR-0009). Open were:
+- what the models see;
+- how many models there are;
+- how VoI becomes an action;
+- which replay states the models may score;
+- where they are fitted;
+- what the first run is.
+
+## Decision
+1. **Inputs: the without view at t.** The model of P learns from the feature row at t of P's *without* view: P's values in (t − L_P, t] and after t hidden, everything else as recorded and unmasked. That is exactly the state a target of (t, P) assumes.
+   - The rows read only rows ≤ t, so they are view features. They are built from the record beside the targets (`sepsis.labels.voi_features`), because `sepsis.features` and `sepsis.action` never read the record.
+   - They do not depend on the setup or the outer fold, so each (patient, t, panel) is built once and cached under `data/cache/voi/<voi key>/features/<feature key>/`. The feature key hashes the target key and the code that builds the rows. The columns are the source run's feature columns, which are also the `Step.features` columns.
+2. **Two parts per panel:** VoI_P = P(available | x) × E[gain_h12 | available, x].
+   - The parts are a LightGBM classifier (binary log-loss) on every decision row and a LightGBM regressor (L2, whose prediction is the mean) on the available rows.
+   - Keeping them apart (ADR-0010 §4) shows how much of the policy is availability, which is the clinicians' ordering pattern and differs a lot between the hospitals, and how much is value.
+   - A part with a constant target is stored as that constant.
+   - Settings: B2's regularised parameters, untuned, deterministic, seeded from the config.
+3. **Action:** each hour, per patient, the policy orders the eligible panel with the largest VoI_P − λ × cost_P if that is strictly above 0, and WAITs otherwise.
+   - It orders at most one panel per patient-hour, because the targets value one request on its own and the values of two requests overlap.
+   - Ties go to the panel order of `PANEL_NAMES`.
+   - `select_action` is pure.
+   - The costs are the relative costs in `configs/voi.yaml`. λ is the price of one order in utility points and is set in the replay config.
+4. **Eligibility.** The models only know states where P shows no value in its window, so P is eligible only if:
+   - the view (`step.view.lab_rows` at t) shows no P value recorded in (t − L_P, t]; and
+   - the policy's own last request of P is at least `cooldown_rows` (12) rows ago, which stops repeated orders after an unavailable request.
+
+   The policy remembers only its own requests, keyed by the per-replay patient code.
+5. **Target `gain_h12`, with a learnability check.** For each fit and panel, the check runs out of fold over the stored folds of the training side. It asks whether the mean true value of the top 10% of rows by predicted VoI is above the panel's mean. The true value is the gain where available and 0 where not.
+   - The result is written to `voi_check.json` and printed. It is never a gate.
+   - The `dscore_t1` fallback (ADR-0010) is chosen for all panels at once, and only if most panels fail.
+6. **Fitted inside the replay run; nothing saved** (ADR-0008). For each fold model of a setup (`replay_setup` takes a policy factory), the run fits the VoI models on that fit's training rows and checks that none of them belong to a patient the fold replays:
+   - A → B: every target row of A_to_B (A-dev);
+   - B → A: likewise on B-dev;
+   - mix fold k: only the rows with `outer_fold == k`, because the mix table has 4 rows per patient, one per outer fold whose training side it is in.
+7. **CPU only.** The installed LightGBM wheel (4.7.0, `win_amd64`) refuses `device="gpu"`, PyPI says the CUDA build is not supported on Windows, and building from source was ruled out. The fits take seconds; the slow parts (building the rows, the replay) are pandas work. `device: cpu` is the only accepted value.
+8. **First run: one screening replay at λ = 0** (`r-voi-001` on b2-001), one LOG row. λ = 0 means "order the best eligible panel whose expected gain is above 0". It is the one value that involves no tuning, and it gives the high-utility end of M6-3's curve. It is not a keep decision. M6-3 sweeps λ and freezes one on the training side.
+
+## Consequences
+- **The training states cover only part of replay.** In training, the other six panels are as recorded at every row. In replay, they are whatever the policy ordered. So the inputs drift as the policy orders less than the record. M6-3's replay is the test of whether that matters.
+- **Repeated replays refit.** Every replay refits 14 models per fold plan (98 per run). That costs seconds per fit, so a λ sweep pays mostly for the replay, not the fits.
+- **Availability may transfer badly across hospitals.** It is ordering behaviour. The A → B vs B → A gap, and the learnability check per setup, show how much.
+- **The burden is capped.** One panel per hour and a cooldown cap it at 24 orders per patient-day. Eligibility lowers it further.

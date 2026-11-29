@@ -1,0 +1,35 @@
+# The VoI models and policy (M6-2, ADR-0011). Read by sepsis.replay.voi_fit.
+# Kept apart from configs/voi.yaml: that file is hashed into the VoI target cache key.
+#
+#   uv run python -m sepsis.replay.run_policies configs/replay_voi.yaml
+#
+# Per panel P: VoI_P = P(available | x) * E[target | available, x], x = the feature row at the
+# decision row t of P's without view (sepsis.labels.voi_features). The policy orders the eligible
+# panel with the largest VoI_P - lambda * cost_P (lambda in the replay config, costs in voi.yaml)
+# if that is above 0, else it waits.
+
+device: cpu             # the installed LightGBM wheel has no GPU build (ADR-0011)
+target: gain_h12        # the default horizon (ADR-0010 §2); dscore_t1 only if gains prove unlearnable
+cooldown_rows: 12       # after its own request of P, the policy waits this many rows before P again
+seed: 0                 # both LightGBM models of every panel
+
+# B2's regularised LightGBM settings (configs/b2_lightgbm.yaml), untuned. Seeds and determinism
+# are set by the code. Classifier: binary log-loss; regressor: L2 (its prediction is the mean).
+classifier: &b2
+  n_estimators: 100
+  learning_rate: 0.1
+  max_depth: 6
+  num_leaves: 41
+  min_child_samples: 173
+  min_child_weight: 35
+  reg_alpha: 100
+  reg_lambda: 20
+  subsample: 0.48
+  colsample_bytree: 0.59
+regressor: *b2
+
+# Reported per panel, never a gate: out of fold over the stored folds, is the mean true value of
+# the top share of rows by predicted VoI above the panel's mean?
+learnability:
+  top_share: 0.1
+provenance: project_assumption
