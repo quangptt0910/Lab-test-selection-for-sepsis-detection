@@ -144,32 +144,52 @@ def fit_voi_models(
     return models
 
 
-def learnability(
+def oof_voi(
     rows: pd.DataFrame,
     folds: pd.Series,
     feature_columns: Sequence[str],
     cfg: VoiPolicyConfig,
-) -> pd.DataFrame:
-    """Per panel, out-of-fold over the patients' stored folds (`folds`: patient_id -> fold): is
-    the mean true value of the top `top_share` of rows by predicted VoI above the panel's mean?
-
-    The true value is the target where available and 0 where not (a request there is worth 0).
-    Reported, never a gate (ADR-0011)."""
-    out = []
+) -> np.ndarray:
+    """The VoI of every row (aligned with `rows`), out of fold over the patients' stored folds
+    (`folds`: patient_id -> fold): per panel, each fold is predicted by a fit on the others."""
     fold_of = rows["patient_id"].map(folds)
     if fold_of.isna().any():
         raise ValueError("every training patient needs a fold")
+    predicted = np.full(len(rows), np.nan)
     for panel in PANEL_NAMES:
         mask = (rows["panel"] == panel).to_numpy()
         if not mask.any():
             continue
         part = rows[mask].reset_index(drop=True)
         fold = fold_of[mask].to_numpy()
-        predicted = np.full(len(part), np.nan)
+        mine = np.full(len(part), np.nan)
         for k in np.unique(fold):
             held = fold == k
             model = _fit(part[~held], feature_columns, cfg)
-            predicted[held] = model.voi(part.loc[held, list(feature_columns)])
+            mine[held] = model.voi(part.loc[held, list(feature_columns)])
+        predicted[mask] = mine
+    return predicted
+
+
+def learnability(
+    rows: pd.DataFrame,
+    folds: pd.Series,
+    feature_columns: Sequence[str],
+    cfg: VoiPolicyConfig,
+) -> pd.DataFrame:
+    """Per panel, out of fold (`oof_voi`): is the mean true value of the top `top_share` of rows
+    by predicted VoI above the panel's mean? That is TOC(top_share) > 0 (`sepsis.eval.rate`).
+
+    The true value is the target where available and 0 where not (a request there is worth 0).
+    Reported, never a gate (ADR-0011)."""
+    out = []
+    every = oof_voi(rows, folds, feature_columns, cfg)
+    for panel in PANEL_NAMES:
+        mask = (rows["panel"] == panel).to_numpy()
+        if not mask.any():
+            continue
+        part = rows[mask].reset_index(drop=True)
+        predicted = every[mask]
         true = part[cfg.target].fillna(0.0).to_numpy(dtype=float)
         top = max(1, int(round(cfg.top_share * len(part))))
         order = np.argsort(-predicted, kind="stable")[:top]

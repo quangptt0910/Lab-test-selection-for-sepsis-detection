@@ -10,6 +10,7 @@ from sepsis.replay.voi_fit import (
     fit_voi_models,
     learnability,
     load_voi_policy_config,
+    oof_voi,
     training_rows,
 )
 
@@ -176,3 +177,27 @@ def test_learnability_finds_a_learnable_gain_and_flags_noise() -> None:
         - good.loc[good["panel"] == "LACTATE", "mean"].item()
     )
     assert set(good.columns) >= {"panel", "rows", "mean", "top_mean", "learnable"}
+
+
+def test_oof_voi_predicts_each_row_from_a_fit_without_its_fold() -> None:
+    rows, folds = _learnable()
+    two = pd.concat([rows, rows.assign(panel="CBC", gain_h12=0.0)], ignore_index=True)
+    cfg = load_voi_policy_config(RAW)
+    predicted = oof_voi(two, folds, ["f"], cfg)
+    assert predicted.shape == (len(two),) and np.isfinite(predicted).all()
+    # A held-out fold changes nothing outside it: refit with fold 0's gains scrambled.
+    held = (two["patient_id"].map(folds) == 0).to_numpy()
+    scrambled = two.copy()
+    scrambled.loc[held, "gain_h12"] = scrambled.loc[held, "gain_h12"].to_numpy()[::-1]
+    again = oof_voi(scrambled, folds, ["f"], cfg)
+    assert np.array_equal(again[held], predicted[held])
+
+
+def test_learnability_is_toc_at_the_top_share_of_the_oof_voi() -> None:
+    rows, folds = _learnable()
+    cfg = load_voi_policy_config(RAW)
+    report = learnability(rows, folds, ["f"], cfg).iloc[0]
+    predicted = oof_voi(rows, folds, ["f"], cfg)
+    true = rows["gain_h12"].to_numpy()
+    top = np.argsort(-predicted, kind="stable")[: int(round(0.1 * len(rows)))]
+    assert report["top_mean"] == pytest.approx(true[top].mean())
