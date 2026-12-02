@@ -61,6 +61,7 @@ Other top-level folders: `configs/`, `experiments/` (`LOG.md`, and gitignored `r
 ## Workflow
 - Any change touching more than one file starts in plan mode. Deterministic code (features, labels, rules, replay masking) is test-first.
 - After implementing: run `make check`, then have the `leakage-reviewer` subagent review the diff.
+- Roles: the main session is head chef; `cook` builds, `taster` + `leakage-reviewer` review, `forager` researches, `pantry` checks what exists and evaluates (`docs/WORKFLOW.md`, Kitchen roles).
 - When you claim a metric or a passing test, show the command and its output.
 - Every experiment appends one row to `experiments/LOG.md`. Never edit past rows.
 - When compacting, preserve: modified files, current experiment id, latest metrics, open leakage concerns.
