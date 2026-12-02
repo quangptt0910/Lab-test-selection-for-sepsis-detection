@@ -199,3 +199,20 @@ def test_meta_records_the_refit_check_of_every_inner_model(built) -> None:
 def test_the_gain_code_is_part_of_the_target_key() -> None:
     # A change to how gains are computed must never be served from an older cache.
     assert "labels/voi.py" in cli.KEY_SOURCES
+
+
+def test_the_masking_code_is_part_of_the_target_key() -> None:
+    assert "data/view.py" in cli.KEY_SOURCES
+
+
+def test_the_build_masks_with_the_configs_p_and_seed_plus_one(toy, monkeypatch) -> None:  # noqa: F811
+    source = _source(toy)
+    real, seen = cli.counterfactual_features, set()
+
+    def spy(*args, **kwargs):
+        seen.add((kwargs["base_masking_p"], kwargs["masking_seed"]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "counterfactual_features", spy)
+    assert _run(toy, _config(toy, source, base_masking_p=0.7, seed=4)) == 0
+    assert seen == {(0.7, 5)}

@@ -2,7 +2,8 @@
 *without* view.
 
 The without view of panel P hides P's values recorded in its look-back window (t - L_P, t] and
-after t; everything else is as recorded, unmasked (ADR-0010 §3). A VoI target of (t, P) assumes
+after t; everything else is as recorded, unmasked (ADR-0010 §3), or with each draw hidden at the
+targets' `base_masking_p` (ADR-0010 amendment, base masking). A VoI target of (t, P) assumes
 exactly this state, and the VoI policy reaches it in replay when P has no value in its window, so
 the VoI model of P learns from these rows.
 
@@ -33,16 +34,28 @@ def decision_feature_rows(
     *,
     panels_config: Mapping[str, Any],
     features_config: Mapping[str, Any],
+    base_masking_p: float = 0.0,
+    masking_seed: int = 0,
 ) -> pd.DataFrame:
     """`patient_id, t, panel` and the feature columns: one row per decision row and panel, the
-    feature row at t of that panel's without view. `record` is cleaned, whole records."""
+    feature row at t of that panel's without view. `record` is cleaned, whole records.
+
+    `base_masking_p` and `masking_seed` must be the targets' (`VoiConfig`): the mask is keyed by
+    the real patient and hour, so the row at t is the state the target of (t, P) assumes."""
     validate_panels(dict(panels_config))
     parts = []
     if len(decisions):
         copies = make_copies(record, decisions[DECISION_KEYS], horizon=0)  # rows 0 .. t
         last = copies.record["hour"].to_numpy() == copies.t
         for panel in PANEL_NAMES:
-            reveal = counterfactual_reveal_rows(copies, panels_config, panel, with_request=False)
+            reveal = counterfactual_reveal_rows(
+                copies,
+                panels_config,
+                panel,
+                with_request=False,
+                base_masking_p=base_masking_p,
+                masking_seed=masking_seed,
+            )
             validate_reveal_rows(copies.record, reveal, panels_config)
             built = build_features(
                 view_table(copies.record, reveal), features_config, panels_config=panels_config

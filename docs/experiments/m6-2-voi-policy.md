@@ -9,7 +9,8 @@
   - The best arm is a **sign-split model trained on the soft gain at τ = 0.03** (`voi-screen-006`). It is the only arm with a positive mean AUTOC (+0.00009), but it is still weak: 24 of 49 AUTOCs above 0.
   - Its argmax panel beats a random one significantly in 4 of 7 fits.
   - It reaches about 2.5× a random panel's value, but only about 5% of the oracle's.
-- **Not a keep decision.** No replay of the new arms has been run.
+- **Replay of 006 (`r-voi-002`, λ = 0, §6).** It orders 26% fewer labs than `r-voi-001` (8.0 against 10.8 per patient-day) and loses utility in three of four setups (−0.004 to −0.019). Not a clear improvement: the screen gain mostly did not carry into replay.
+- **Not a keep decision.**
 
 **Conditions:**
 - Dev results only (ADR-0004); the test parts were not touched.
@@ -128,11 +129,39 @@ With 49 uncorrected 95% intervals, about 2.5 verdicts outside 0 are expected by 
 - **Weakest panel.** LACTATE is positive in 0 of 7 fits under 006.
 
 ## 5. Limits
-- **No replay of 002–006 yet.** Screens use the as-recorded training states. Replay states differ: the other panels are those the policy ordered, not those recorded (ADR-0011 consequences). An arm can win the screen and lose in replay.
+- **Only 006 is replayed (§6).** Screens use the as-recorded training states. Replay states differ: the other panels are those the policy ordered, not those recorded (ADR-0011 consequences). An arm can win the screen and lose in replay.
 - **Soft targets change VoI's units.** λ for those arms is a threshold on that scale, so arms are compared on utility against labs per patient-day, never at one shared λ (ADR-0011 amendment).
 - **One seed per arm.** The bootstrap CIs hold the fitted models fixed (grf's RATE convention), so refit variance is not in them.
 
-## 6. Next
-1. **Replay 006 as `r-voi-002`**, sweeping a few λ values to place it on the utility versus labs per patient-day plane next to AS_RECORDED. This is M6-3's comparison. It needs a yes, at about 45 min per λ.
-2. **Optional, before the replay:** a rebuild with τ ∈ {0.1, 0.3} (one about 16 min rebuild plus two screens), because the gain still grows at the largest τ tried.
-3. **If the replay still trails AS_RECORDED:** the base-state fix, training on states with the other panels hidden, as in replay.
+## 6. The replay of arm 006, `r-voi-002` (λ = 0)
+**Run:** commit `d93cc70` (clean tree), `uv run python -m sepsis.replay.run_policies configs/replay_voi_002.yaml`, with `configs/voi_policy_006.yaml` (`model: sign_split`, `target: soft0.03_h12`; all else as `r-voi-001`). One LOG row.
+
+**Utility @ labs per patient-day** (LOG rows):
+
+| id | policy | A→B | B→A | mix→A | mix→B | AUROC (mean of 4) | labs/pt-day (mean of 4) |
+|---|---|---|---|---|---|---|---|
+| r-all-001 | ALL | 0.309 | 0.314 | 0.426 | 0.363 | 0.807 | 168.0 |
+| r-asrec-001 | AS_RECORDED | 0.309 @ 9.1 | 0.314 @ 14.1 | 0.426 @ 14.1 | 0.363 @ 9.1 | 0.807 | 11.6 |
+| r-voi-001 | VOI two-part, `gain_h12` | 0.274 @ 11.5 | 0.319 @ 11.5 | 0.396 @ 9.9 | 0.315 @ 10.2 | 0.785 | 10.8 |
+| **r-voi-002** | **VOI sign split, `soft0.03_h12`** | **0.270 @ 9.0** | **0.320 @ 8.5** | **0.385 @ 7.2** | **0.296 @ 7.2** | **0.779** | **8.0** |
+| r-none-001 | NONE | 0.268 | 0.166 | 0.337 | 0.262 | 0.761 | 0.0 |
+
+**Unavailable rate** (`scores.json`): 0.690, 0.533, 0.520, 0.704, against 0.729, 0.642, 0.591, 0.713 for `r-voi-001`.
+
+**Utility gained over NONE per lab per patient-day:**
+
+| | A→B | B→A | mix→A | mix→B |
+|---|---|---|---|---|
+| r-voi-001 | 0.0005 | 0.0133 | 0.0060 | 0.0052 |
+| r-voi-002 | 0.0002 | 0.0181 | 0.0067 | 0.0047 |
+
+**Reading:**
+- **Burden differs.** At λ = 0 the two arms order different amounts, so this is not a comparison at equal burden. 002 orders fewer labs, and fewer of its orders are unavailable.
+- **Per lab it is mixed.** 002 is better in B→A and mix→A, and worse in A→B and mix→B.
+- **B→A.** 002 beats AS_RECORDED (0.320 against 0.314) with 40% fewer labs (8.5 against 14.1).
+- **A→B and mix→B.** Both arms stay far below AS_RECORDED. A→B is barely above NONE in both.
+- **Overall.** The screen gain of 006 mostly did not become utility. The more likely bottleneck is the state mismatch: VoI is trained on states where the other panels are as recorded, but replay shows only what the policy ordered (§5).
+
+## 7. Next
+1. **The base-state fix:** train the VoI models on states where the other panels are partly hidden, as in replay, and fold soft τ ∈ {0.1, 0.3} into the same rebuild. Judged by replay only, because it also changes the screen's true value.
+2. **The λ sweep (M6-3):** place each arm on the utility against labs per patient-day plane next to AS_RECORDED.

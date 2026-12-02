@@ -74,3 +74,27 @@ def test_the_loader_refuses_missing_feature_rows(built) -> None:
     (inputs.feature_dir / "meta.json").unlink()
     with pytest.raises(RunRefusedError, match="build_voi_features"):
         cli.load_voi_inputs(config, source, dev)
+
+
+def test_the_masking_code_is_part_of_the_feature_key() -> None:
+    assert "data/view.py" in cli.KEY_SOURCES
+
+
+def test_the_rows_are_masked_like_the_targets(toy, monkeypatch) -> None:  # noqa: F811
+    _setup(toy)
+    path = toy["root"] / "voi.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {**VOI, "source_run": "toy-src", "chunk_patients": 7, "base_masking_p": 0.7, "seed": 4}
+        )
+    )
+    assert _run(toy, path, targets_cli) == 0
+    real, seen = cli.decision_feature_rows, set()
+
+    def spy(*args, **kwargs):
+        seen.add((kwargs["base_masking_p"], kwargs["masking_seed"]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "decision_feature_rows", spy)
+    assert _run(toy, path) == 0
+    assert seen == {(0.7, 5)}

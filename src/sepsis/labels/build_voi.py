@@ -60,13 +60,14 @@ from sepsis.labels.voi import (
 from sepsis.risk.base import RiskModel
 
 # Code that shapes the targets beyond the feature tables (whose key already covers data/,
-# features/ and labels/).
+# features/ and labels/; listed again where the targets depend on them directly).
 KEY_SOURCES = (
     "eval/refit.py",
     "eval/runner.py",
     "eval/experiment_config.py",
     "risk",
     "labels/voi.py",
+    "data/view.py",  # the base mask (mask_panel_draws, panel_draws)
 )
 # The source run's outputs the targets depend on: its frozen thresholds and the out-of-fold
 # scores the refits are checked against.
@@ -182,10 +183,13 @@ def build_targets(
     seed: int,
     horizons: Sequence[int],
     soft_taus: Sequence[float] = (),
+    base_masking_p: float = 0.0,
+    masking_seed: int = 0,
 ) -> dict[str, pd.DataFrame]:
     """The target table of every setup for the patients in `record` (cleaned, whole records).
 
-    `utility` holds `patient_id, hour, utility_diff` for the same rows.
+    `utility` holds `patient_id, hour, utility_diff` for the same rows. `seed` places the decision
+    rows; `base_masking_p` and `masking_seed` hide other panel draws (`counterfactual_features`).
     """
     ids = sorted(set().union(*(s.ids for s in scorers)) & set(record["patient_id"]))
     record = record[record["patient_id"].isin(ids)]
@@ -211,6 +215,8 @@ def build_targets(
             horizon=max(horizons),
             panels_config=panels_config,
             features_config=features_config,
+            base_masking_p=base_masking_p,
+            masking_seed=masking_seed,
         )
         index = pd.MultiIndex.from_frame(rows.keys[["patient_id", "hour"]])
         values = ud.reindex(index).to_numpy(dtype=float)
@@ -343,6 +349,8 @@ def main(
             seed=cfg.seed,
             horizons=cfg.horizons,
             soft_taus=cfg.soft_taus,
+            base_masking_p=cfg.base_masking_p,
+            masking_seed=cfg.masking_seed,
         )
         for setup, table in found.items():
             parts.setdefault(setup, []).append(table)

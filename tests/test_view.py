@@ -12,6 +12,7 @@ from sepsis.data.view import (
     build_view_at,
     evaluation_reveal_rows,
     mask_panel_draws,
+    panel_draws,
     training_reveal_rows,
     validate_reveal_rows,
     view_at,
@@ -355,6 +356,66 @@ def test_masking_extremes(panels: dict) -> None:
     assert mask_panel_draws(full, panels, p=1.0, seed=0)[LABS_HERE].isna().all().all()
     with pytest.raises(ValueError, match="between 0 and 1"):
         mask_panel_draws(full, panels, p=1.5, seed=0)
+
+
+def _full_tiny() -> pd.DataFrame:
+    """B_2 (4 rows) before A_1 (6 rows), Lactate, pH and WBC recorded at every row."""
+    frames = [
+        pd.DataFrame({"patient_id": pid, "hour": range(n), "Lactate": 2.0, "pH": 7.4, "WBC": 10.0})
+        for pid, n in (("B_2", 4), ("A_1", 6))
+    ]
+    return as_recorded_reveal_rows(pd.concat(frames, ignore_index=True), delay=1)
+
+
+# The mask of `_full_tiny` at p = 0.5, seed 7, taken from the per-row masking code before the draws
+# were indexed by hour (base-state fix). Training masking and its cache keys' meaning rest on it.
+PINNED_MASK = {
+    ("A_1", "pH"): [1.0, NAN, 3.0, 4.0, 5.0, NAN],
+    ("A_1", "Lactate"): [1.0, NAN, 3.0, 4.0, 5.0, 6.0],
+    ("A_1", "WBC"): [1.0, 2.0, 3.0, 4.0, 5.0, NAN],
+    ("B_2", "pH"): [NAN, NAN, 3.0, NAN],
+    ("B_2", "Lactate"): [1.0, NAN, 3.0, NAN],
+    ("B_2", "WBC"): [1.0, NAN, 3.0, 4.0],
+}
+
+
+def test_the_mask_of_a_real_record_is_unchanged(panels: dict) -> None:
+    masked = mask_panel_draws(_full_tiny(), panels, p=0.5, seed=7)
+    for (pid, lab), expected in PINNED_MASK.items():
+        mine = masked.loc[masked["patient_id"] == pid, lab].to_list()
+        np.testing.assert_array_equal(mine, expected, err_msg=f"{pid} {lab}")
+
+
+def test_panel_draws_depend_only_on_id_hour_and_seed() -> None:
+    joint = panel_draws(["A_1", "B_2", "A_1", "A_1"], [3, 0, 0, 3], seed=4)
+    assert joint.shape == (4, 7)
+    np.testing.assert_array_equal(joint[0], joint[3])  # a copy of A_1 hour 3: the same draws
+    np.testing.assert_array_equal(joint[0], panel_draws(["A_1"], [3], seed=4)[0])  # alone
+    np.testing.assert_array_equal(joint[1], panel_draws(["B_2"], [0], seed=4)[0])
+    assert not np.array_equal(joint[0], joint[2])  # another hour: other draws
+    assert not np.array_equal(joint[0], panel_draws(["A_1"], [3], seed=5)[0])
+
+
+def test_masking_by_given_ids_gives_every_copy_the_real_records_mask(panels: dict) -> None:
+    full = _full_tiny()
+    a = full[full["patient_id"] == "A_1"]
+    # Two copies of A_1, rows 0..3 and 0..5, under their own ids.
+    copies = pd.concat(
+        [a[a["hour"] <= 3].assign(patient_id="A_1|3"), a.assign(patient_id="A_1|5")],
+        ignore_index=True,
+    )
+    masked = mask_panel_draws(copies, panels, p=0.5, seed=7, ids=np.array(["A_1"] * 10))
+    for lab in ("pH", "Lactate", "WBC"):
+        expected = PINNED_MASK[("A_1", lab)]
+        np.testing.assert_array_equal(
+            masked.loc[masked["patient_id"] == "A_1|3", lab], expected[:4]
+        )
+        np.testing.assert_array_equal(masked.loc[masked["patient_id"] == "A_1|5", lab], expected)
+
+
+def test_masking_by_ids_needs_one_id_per_row(panels: dict) -> None:
+    with pytest.raises(ValueError, match="one id per row"):
+        mask_panel_draws(_full_tiny(), panels, p=0.5, seed=7, ids=np.array(["A_1"]))
 
 
 def test_masking_never_touches_vitals(panels: dict) -> None:

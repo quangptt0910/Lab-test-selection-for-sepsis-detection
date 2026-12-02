@@ -173,3 +173,20 @@ def test_the_screen_config_is_checked() -> None:
     arm = screen.load_screen_config(raw | {"policy_override": {"model": "sign_split"}})
     assert arm.policy_override == {"model": "sign_split"}
     assert screen.load_screen_config(raw).policy_override == {}
+
+
+def test_screen_007_is_arm_006_on_the_masked_targets() -> None:
+    old = screen.load_screen_config(yaml.safe_load(Path("configs/voi_screen_006.yaml").read_text()))
+    new = screen.load_screen_config(yaml.safe_load(Path("configs/voi_screen_007.yaml").read_text()))
+    assert new.targets_config == Path("configs/voi_masked.yaml")
+    assert new.id == "voi-screen-007"
+    for field in ("source_run", "policy_config", "true_value", "toc_q", "reps", "seed", "ci"):
+        assert getattr(new, field) == getattr(old, field)
+    assert (
+        new.policy_override
+        == old.policy_override
+        == {
+            "model": "sign_split",
+            "target": "soft0.03_h12",
+        }
+    )

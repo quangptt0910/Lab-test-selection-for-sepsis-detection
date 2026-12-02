@@ -16,6 +16,7 @@ from sepsis.data.columns import LABS, present
 from sepsis.data.panels import PANEL_NAMES, PANELS_CONFIG
 from sepsis.data.view import KEYS, as_recorded_reveal_rows, view_table
 from sepsis.features.builder import build_features
+from sepsis.labels.voi import counterfactual_reveal_rows, make_copies
 from sepsis.labels.voi_features import decision_feature_rows
 
 CLEANING = load_yaml(CLEANING_CONFIG)
@@ -103,6 +104,50 @@ def test_where_the_window_is_empty_the_row_is_the_as_recorded_row() -> None:
     pd.testing.assert_series_equal(
         mine[columns].astype(float), expected[columns].astype(float), check_names=False
     )
+
+
+def _masked_rows(record: pd.DataFrame, ts: list[int], p: float) -> pd.DataFrame:
+    decisions = pd.DataFrame({"patient_id": "A_1", "t": ts})
+    return decision_feature_rows(
+        record,
+        decisions,
+        panels_config=PANELS,
+        features_config=FEATURES,
+        base_masking_p=p,
+        masking_seed=1,
+    )
+
+
+@pytest.mark.parametrize("panel", ["LACTATE", "CBC", "CHEM"])
+def test_the_input_state_at_t_is_the_targets_without_state_at_t(panel: str) -> None:
+    # The VoI target of (t, P) is built on copies of rows 0 .. t + 12 under the base mask; the
+    # model input of (t, P) must be the feature row at t of that same without view.
+    record = _record()
+    ts = [5, 13, 20]
+    rows = _masked_rows(record, ts, p=0.7)
+    copies = make_copies(record, pd.DataFrame({"patient_id": "A_1", "t": ts}), horizon=12)
+    reveal = counterfactual_reveal_rows(
+        copies, PANELS, panel, with_request=False, base_masking_p=0.7, masking_seed=1
+    )
+    built = build_features(view_table(copies.record, reveal), FEATURES, panels_config=PANELS)
+    at_t = built[(copies.record["hour"].to_numpy() == copies.t)].reset_index(drop=True)
+    unmasked = _rows(record, ts)
+    moved = False
+    for i, t in enumerate(ts):
+        expected = at_t.iloc[i]
+        mine = rows[(rows["t"] == t) & (rows["panel"] == panel)].iloc[0]
+        columns = [c for c in expected.index if c not in KEYS]
+        pd.testing.assert_series_equal(
+            mine[columns].astype(float), expected[columns].astype(float), check_names=False
+        )
+        plain = unmasked[(unmasked["t"] == t) & (unmasked["panel"] == panel)].iloc[0]
+        moved |= not mine[columns].astype(float).equals(plain[columns].astype(float))
+    assert moved  # the mask changed some input state
+
+
+def test_base_masking_at_zero_gives_the_unmasked_rows() -> None:
+    record = _record()
+    pd.testing.assert_frame_equal(_masked_rows(record, [5, 13], p=0.0), _rows(record, [5, 13]))
 
 
 def test_no_decision_rows_gives_an_empty_table() -> None:

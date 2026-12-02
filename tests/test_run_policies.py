@@ -313,3 +313,14 @@ def test_a_voi_run_refuses_missing_feature_rows(toy, monkeypatch) -> None:  # no
     with pytest.raises(RunRefusedError, match="build_voi_features"):
         _run(toy, config)
     assert not (_runs(toy) / "r-voi-t.partial").exists()
+
+
+def test_the_base_state_replay_differs_from_r_voi_002_in_its_targets_only() -> None:
+    old = cli.load_replay_config(Path("configs/replay_voi_002.yaml"))
+    new = cli.load_replay_config(Path("configs/replay_voi_003.yaml"))
+    assert new["policies"] == {"VOI": "r-voi-003"}
+    assert new["voi"]["targets_config"] == "configs/voi_masked.yaml"
+    assert {k: v for k, v in new["voi"].items() if k != "targets_config"} == {
+        k: v for k, v in old["voi"].items() if k != "targets_config"
+    }
+    assert new["source_run"] == old["source_run"]

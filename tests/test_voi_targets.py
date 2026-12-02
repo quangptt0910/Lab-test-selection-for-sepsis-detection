@@ -13,7 +13,13 @@ from sepsis.config import CLEANING_CONFIG, FEATURES_CONFIG, load_yaml
 from sepsis.data.clean import clean
 from sepsis.data.columns import LABS, present
 from sepsis.data.panels import PANEL_NAMES, PANELS_CONFIG
-from sepsis.data.view import KEYS, validate_reveal_rows, view_table
+from sepsis.data.view import (
+    KEYS,
+    as_recorded_reveal_rows,
+    mask_panel_draws,
+    validate_reveal_rows,
+    view_table,
+)
 from sepsis.features.builder import build_features
 from sepsis.labels.utility import LABELS_CONFIG, UtilityConstants, utility_targets
 from sepsis.labels.voi import (
@@ -242,6 +248,132 @@ def test_copy_features_equal_an_independent_build_of_each_decision_row() -> None
             pd.testing.assert_frame_equal(mine[columns], expected[columns])
 
 
+# --- Base masking (base-state fix): the other draws partly hidden, one mask per real patient ------
+
+BASE_P, MASK_SEED = 0.7, 1
+
+
+def _toy_a1() -> pd.DataFrame:
+    record = clean(toy_record(), CLEANING)
+    return record[record["patient_id"] == "A_1"].reset_index(drop=True)
+
+
+def _masked_copies(record: pd.DataFrame, ts: list[int], with_request: bool, p: float = BASE_P):
+    copies = make_copies(record, pd.DataFrame({"patient_id": "A_1", "t": ts}), horizon=12)
+    reveal = counterfactual_reveal_rows(
+        copies,
+        PANELS,
+        "LACTATE",
+        with_request=with_request,
+        base_masking_p=p,
+        masking_seed=MASK_SEED,
+    )
+    validate_reveal_rows(copies.record, reveal, PANELS)
+    return copies, reveal
+
+
+def _hand_masked_reveal(record: pd.DataFrame, t: int, with_request: bool) -> pd.DataFrame:
+    """The real record's mask (keyed by its own id), then the ADR-0010 §3 rule for LACTATE: its
+    window hidden (with: every recorded window value at t + 1, masked or not), after t hidden."""
+    recorded = as_recorded_reveal_rows(record, delay=1)
+    masked = mask_panel_draws(recorded, PANELS, BASE_P, MASK_SEED)
+    out = masked[masked["hour"] <= t + 12].reset_index(drop=True)
+    row = out["hour"].to_numpy()
+    window = (row > t - LACTATE_L) & (row <= t)
+    lactate = out["Lactate"].to_numpy().copy()
+    lactate[window | (row > t)] = np.nan
+    if with_request:
+        lactate[window & recorded.loc[: len(out) - 1, "Lactate"].notna().to_numpy()] = t + 1.0
+    return out.assign(Lactate=lactate)
+
+
+@pytest.mark.parametrize("with_request", [False, True])
+def test_every_copy_sees_the_real_records_mask(with_request: bool) -> None:
+    record = _toy_a1()
+    copies, reveal = _masked_copies(record, [3, 7, 13], with_request)
+    for t in (3, 7, 13):
+        mine = reveal[(copies.t == t)].reset_index(drop=True)
+        expected = _hand_masked_reveal(record, t, with_request)
+        pd.testing.assert_frame_equal(
+            mine.drop(columns="patient_id"), expected.drop(columns="patient_id")
+        )
+
+
+def test_two_copies_hide_the_same_draws_at_shared_hours() -> None:
+    record = _toy_a1()
+    copies, reveal = _masked_copies(record, [3, 7], with_request=False)
+    others = [lab for lab in present(LABS, record.columns) if lab != "Lactate"]
+    early = reveal[copies.t == 3].set_index("hour")[others]
+    late = reveal[copies.t == 7].set_index("hour").loc[early.index, others]
+    pd.testing.assert_frame_equal(early.isna(), late.isna())
+    plain = as_recorded_reveal_rows(record, delay=1).set_index("hour").loc[early.index, others]
+    assert (plain.notna() & early.isna()).any().any()  # the mask hid something here
+
+
+def test_with_reveals_a_masked_window_value() -> None:
+    record = _toy_a1()
+    t = 13
+    plain = as_recorded_reveal_rows(record, delay=1)
+    real_mask = mask_panel_draws(plain, PANELS, BASE_P, MASK_SEED)
+    in_window = (record["hour"] > t - LACTATE_L) & (record["hour"] <= t)
+    masked_here = in_window & record["Lactate"].notna() & real_mask["Lactate"].isna()
+    assert masked_here.any()  # the case under test exists
+    copies, with_ = _masked_copies(record, [t], with_request=True)
+    _, without = _masked_copies(record, [t], with_request=False)
+    rows = record.loc[masked_here, "hour"]
+    assert (with_.set_index("hour").loc[rows, "Lactate"] == t + 1).all()
+    assert without.set_index("hour").loc[rows, "Lactate"].isna().all()
+    recorded_window = record.loc[in_window & record["Lactate"].notna(), "hour"]
+    assert without.set_index("hour").loc[recorded_window, "Lactate"].isna().all()
+
+
+def test_masked_copy_features_equal_an_independent_build_of_each_decision_row() -> None:
+    record = _toy_a1()
+    rows = counterfactual_features(
+        record,
+        pd.DataFrame({"patient_id": ["A_1", "A_1"], "t": [5, 13]}),
+        "LACTATE",
+        horizon=12,
+        panels_config=PANELS,
+        features_config=FEATURES,
+        base_masking_p=BASE_P,
+        masking_seed=MASK_SEED,
+    )
+    for t in (5, 13):
+        for with_request, built in ((False, rows.without_X), (True, rows.with_X)):
+            upto = record[record["hour"] <= t + 12].reset_index(drop=True)
+            view = view_table(upto, _hand_masked_reveal(record, t, with_request))
+            expected = build_features(view, FEATURES, panels_config=PANELS)
+            expected = expected[expected["hour"] > t].reset_index(drop=True)
+            mine = built[(rows.keys["t"] == t).to_numpy()].reset_index(drop=True)
+            columns = [c for c in expected.columns if c not in KEYS]
+            pd.testing.assert_frame_equal(mine[columns], expected[columns])
+
+
+def test_base_masking_at_zero_is_the_unmasked_rule() -> None:
+    record = _toy_a1()
+    for with_request in (False, True):
+        copies, zero = _masked_copies(record, [3, 15], with_request, p=0.0)
+        plain = counterfactual_reveal_rows(copies, PANELS, "LACTATE", with_request=with_request)
+        pd.testing.assert_frame_equal(zero, plain)
+        for t in (3, 15):
+            mine = zero[copies.t == t].reset_index(drop=True).drop(columns="patient_id")
+            hand = _hand_reveal(record, t, with_request).drop(columns="patient_id")
+            pd.testing.assert_frame_equal(mine, hand)
+
+
+@pytest.mark.parametrize("with_request", [False, True])
+def test_base_masking_never_reveals_or_moves_a_value(with_request: bool) -> None:
+    record = _toy_a1()
+    _, masked = _masked_copies(record, [3, 7, 13], with_request)
+    _, plain = _masked_copies(record, [3, 7, 13], with_request, p=0.0)
+    labs = present(LABS, record.columns)
+    shown = masked[labs].notna()
+    assert not (shown & plain[labs].isna()).any().any()
+    assert ((masked[labs] == plain[labs]) | ~shown).all().all()  # a shown value is not moved
+    assert (plain[labs].notna() & ~shown).any().any()  # and it does hide
+
+
 # --- The gain (acceptance: the target matches its definition on a hand-built patient) -------------
 
 
@@ -304,10 +436,10 @@ def test_a_reveal_that_breaks_the_reveal_rules_is_refused(monkeypatch) -> None:
 
     real = voi.counterfactual_reveal_rows
 
-    def too_old(copies, panels_config, panel, *, with_request):
+    def too_old(copies, panels_config, panel, *, with_request, **masking):
         # Row 3 is outside the window (rows 4 .. 15) of a request at t = 15: revealing it at 16
         # breaks the look-back rule, which `view_table` alone would not notice.
-        reveal = real(copies, panels_config, panel, with_request=with_request)
+        reveal = real(copies, panels_config, panel, with_request=with_request, **masking)
         reveal.loc[reveal["hour"] == 3, "Lactate"] = 16.0
         return reveal
 
@@ -428,6 +560,31 @@ def test_the_new_columns_are_nan_where_unavailable() -> None:
 def test_bad_soft_taus_are_refused(taus) -> None:
     with pytest.raises(ValueError, match="soft_taus"):
         load_voi_config({**VOI, "soft_taus": taus})
+
+
+def test_base_masking_is_off_unless_the_config_sets_it() -> None:
+    assert "base_masking_p" not in VOI  # configs/voi.yaml: the r-voi-001/002 targets
+    assert load_voi_config(VOI).base_masking_p == 0.0
+    assert load_voi_config({**VOI, "base_masking_p": 0.7}).base_masking_p == 0.7
+    assert load_voi_config({**VOI, "base_masking_p": 0}).base_masking_p == 0.0
+
+
+def test_the_mask_seed_is_the_config_seed_plus_one() -> None:
+    # Apart from the decision-row offsets, which use rng([seed, crc32(id)]) (base-state fix).
+    assert load_voi_config({**VOI, "seed": 5}).masking_seed == 6
+
+
+@pytest.mark.parametrize("p", [-0.1, 1.0, 1.5, True, "0.7", None, [0.7]])
+def test_a_bad_base_masking_p_is_refused(p) -> None:
+    with pytest.raises(ValueError, match="base_masking_p"):
+        load_voi_config({**VOI, "base_masking_p": p})
+
+
+def test_the_masked_voi_config_masks_70_percent_with_five_soft_taus() -> None:
+    cfg = load_voi_config(load_yaml("configs/voi_masked.yaml"))
+    assert cfg.base_masking_p == 0.7
+    assert cfg.soft_taus == (0.003, 0.01, 0.03, 0.1, 0.3)
+    assert cfg == load_voi_config({**VOI, "base_masking_p": 0.7, "soft_taus": list(cfg.soft_taus)})
 
 
 def test_the_config_reads_the_soft_taus() -> None:

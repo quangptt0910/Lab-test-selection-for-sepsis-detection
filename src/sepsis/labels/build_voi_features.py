@@ -3,9 +3,9 @@
     uv run python -m sepsis.labels.build_voi_features configs/voi.yaml [--allow-dirty]
 
 For every decision row of the targets built by `sepsis.labels.build_voi` (same config), and every
-panel, the feature row at t of that panel's without view (`sepsis.labels.voi_features`). The rows
-do not depend on the setup or outer fold (one record, unmasked), so each (patient, t, panel) is
-built once and every setup joins on it.
+panel, the feature row at t of that panel's without view (`sepsis.labels.voi_features`), under the
+targets' base mask. The rows do not depend on the setup or outer fold (one record, one mask per
+patient), so each (patient, t, panel) is built once and every setup joins on it.
 
 Writes `<cache_dir>/voi/<voi key>/features/<feature key>/rows.parquet` and `meta.json` (via
 `.partial`). The feature key hashes the target key and this code. An existing key is reused.
@@ -45,7 +45,12 @@ from sepsis.labels.voi import DECISION_KEYS, load_voi_config
 from sepsis.labels.voi_features import ROW_KEYS, decision_feature_rows
 
 # The code that shapes these rows beyond the target key (which covers the feature tables' key).
-KEY_SOURCES = ("labels/voi.py", "labels/voi_features.py", "labels/build_voi_features.py")
+KEY_SOURCES = (
+    "labels/voi.py",
+    "labels/voi_features.py",
+    "labels/build_voi_features.py",
+    "data/view.py",  # the base mask (mask_panel_draws, panel_draws)
+)
 PACKAGE = Path(sepsis.__file__).resolve().parent
 
 
@@ -160,6 +165,8 @@ def main(
             decisions[decisions["patient_id"].isin(keep)],
             panels_config=settings.panels,
             features_config=features_config,
+            base_masking_p=cfg.base_masking_p,  # the targets' mask (same config)
+            masking_seed=cfg.masking_seed,
         )
         parts.append(rows[[*ROW_KEYS, *columns]])
         print(
