@@ -22,6 +22,13 @@ from sepsis.labels.voi import decision_rows
 
 VOI = yaml.safe_load(Path("configs/voi.yaml").read_text(encoding="utf-8"))
 GAINS = ["gain_h1", "gain_h6", "gain_h12"]
+# Sign parts at h12, and the soft gains of configs/voi.yaml (tau 0.003, 0.01, 0.03).
+SOFT = [
+    f"{stem}_{part}"
+    for stem in ("soft0.003", "soft0.01", "soft0.03")
+    for part in ("h1", "h6", "h12", "pos_h12", "neg_h12")
+]
+VALUES = [*GAINS, "gain_pos_h12", "gain_neg_h12", *SOFT]
 COLUMNS = [
     "setup",
     "outer_fold",
@@ -30,7 +37,7 @@ COLUMNS = [
     "t",
     "panel",
     "available",
-    *GAINS,
+    *VALUES,
     "dscore_t1",
     "score_without_t1",
     "alarm_without_t1",
@@ -112,8 +119,10 @@ def test_one_table_per_setup_with_the_agreed_columns(built) -> None:
         assert set(table["panel"]) == set(PANEL_NAMES)
         assert set(table["available"]) <= {0, 1}
         gone = table["available"] == 0
-        assert table.loc[gone, GAINS].isna().all().all()
-        assert table.loc[~gone, GAINS].notna().all().all()
+        assert table.loc[gone, VALUES].isna().all().all()
+        assert table.loc[~gone, VALUES].notna().all().all()
+        parts = table.loc[~gone, "gain_pos_h12"] + table.loc[~gone, "gain_neg_h12"]
+        assert np.allclose(parts, table.loc[~gone, "gain_h12"])
 
 
 def test_training_side_only_and_scored_by_the_model_that_held_each_patient_out(built) -> None:
@@ -185,3 +194,8 @@ def test_meta_records_the_refit_check_of_every_inner_model(built) -> None:
     assert len(checks) == meta["inner_models"] == 5 + 5 + 5 * 4  # A_to_B, B_to_A, mix
     assert all(c["rows_off"] == 0 and c["rows"] > 0 for c in checks)  # same machine: exact
     assert meta["config"]["refit_check"] == VOI["refit_check"]
+
+
+def test_the_gain_code_is_part_of_the_target_key() -> None:
+    # A change to how gains are computed must never be served from an older cache.
+    assert "labels/voi.py" in cli.KEY_SOURCES

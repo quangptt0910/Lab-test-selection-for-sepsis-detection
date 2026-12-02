@@ -25,6 +25,7 @@ from sepsis.labels.voi import (
     load_voi_config,
     make_copies,
     panel_targets,
+    target_columns,
 )
 
 CLEANING = load_yaml(CLEANING_CONFIG)
@@ -317,3 +318,117 @@ def test_a_reveal_that_breaks_the_reveal_rules_is_refused(monkeypatch) -> None:
         counterfactual_features(
             record, decisions, "LACTATE", horizon=12, panels_config=PANELS, features_config=FEATURES
         )
+
+
+# --- Sign parts and soft gains (ADR-0010 amendment) -----------------------------------------------
+
+
+def _one_row(score_with, score_without, ud, *, soft_taus=(0.01,)) -> pd.Series:
+    """One decision row t = 0 scored at hours 1 .. len(ud), threshold 0, horizon 12."""
+    n = len(ud)
+    keys = pd.DataFrame({"patient_id": "A_1", "t": 0, "hour": range(1, n + 1)})
+    found = gains(
+        keys,
+        np.array(score_with),
+        np.array(score_without),
+        np.array(ud),
+        threshold=0.0,
+        horizons=(12,),
+        soft_taus=soft_taus,
+    )
+    return found.iloc[0]
+
+
+# Hours 1 .. 3: the reveal lifts hours 1 and 2 over the threshold (by 0.05 each side), not hour 3.
+# Hour 1 is an early septic hour (+1), hour 2 a false-alarm hour (-0.05).
+WITH, WITHOUT, UD = [0.05, 0.05, -0.05], [-0.05, -0.05, -0.05], [1.0, -0.05, 1.0]
+SIG = 2 / (1 + np.exp(-5.0)) - 1  # sigma(0.05 / 0.01) - sigma(-0.05 / 0.01)
+
+
+def test_the_sign_parts_split_the_hard_gain() -> None:
+    row = _one_row(WITH, WITHOUT, UD)
+    assert row["gain_h12"] == pytest.approx(0.95)
+    assert row["gain_pos_h12"] == pytest.approx(1.0)
+    assert row["gain_neg_h12"] == pytest.approx(-0.05)
+
+
+def test_the_soft_gain_counts_each_move_by_its_smoothed_alarm_change() -> None:
+    row = _one_row(WITH, WITHOUT, UD)
+    assert row["soft0.01_h12"] == pytest.approx(0.95 * SIG)
+    assert row["soft0.01_pos_h12"] == pytest.approx(SIG)
+    assert row["soft0.01_neg_h12"] == pytest.approx(-0.05 * SIG)
+
+
+def test_a_tiny_tau_gives_back_the_hard_gain() -> None:
+    row = _one_row(WITH, WITHOUT, UD, soft_taus=(1e-6,))
+    assert row["soft1e-06_h12"] == pytest.approx(row["gain_h12"])
+
+
+def test_a_move_far_below_the_threshold_is_worth_almost_nothing() -> None:
+    row = _one_row([-0.9], [-1.0], [1.0])
+    assert row["gain_h12"] == 0.0
+    assert abs(row["soft0.01_h12"]) < 1e-30
+
+
+def test_a_move_toward_the_threshold_counts_partly() -> None:
+    row = _one_row([-0.01], [-0.05], [1.0])
+    expected = 1 / (1 + np.exp(1.0)) - 1 / (1 + np.exp(5.0))
+    assert row["gain_h12"] == 0.0
+    assert row["soft0.01_h12"] == pytest.approx(expected)
+
+
+def test_target_columns_name_every_value_column() -> None:
+    assert target_columns((1, 12), (0.01,)) == [
+        "gain_h1",
+        "gain_h12",
+        "gain_pos_h12",
+        "gain_neg_h12",
+        "soft0.01_h1",
+        "soft0.01_h12",
+        "soft0.01_pos_h12",
+        "soft0.01_neg_h12",
+        "dscore_t1",
+        "score_without_t1",
+        "alarm_without_t1",
+    ]
+
+
+def test_the_new_columns_are_nan_where_unavailable() -> None:
+    record = _hand_patient(lactate={3: 2.0})
+    decisions = pd.DataFrame({"patient_id": "A_1", "t": [3, 20]})
+    rows = counterfactual_features(
+        record,
+        decisions.iloc[:1],
+        "LACTATE",
+        horizon=12,
+        panels_config=PANELS,
+        features_config=FEATURES,
+    )
+    utility = utility_targets(record[[*KEYS, "SepsisLabel"]], CONSTANTS)
+    ud = rows.keys.merge(utility, on=KEYS, how="left")["utility_diff"].to_numpy()
+    model = LactateModel()
+    found = gains(
+        rows.keys,
+        model.predict(rows.with_X),
+        model.predict(rows.without_X),
+        ud,
+        threshold=THRESHOLD,
+        horizons=HORIZONS,
+        soft_taus=(0.01,),
+    )
+    table = panel_targets(
+        availability(record, PANELS, decisions), found, "LACTATE", HORIZONS, (0.01,)
+    ).set_index("t")
+    new = ["gain_pos_h12", "gain_neg_h12", "soft0.01_h12", "soft0.01_pos_h12", "soft0.01_neg_h12"]
+    assert table.loc[20, new].isna().all()
+    assert np.isfinite(table.loc[3, new].to_numpy(dtype=float)).all()
+
+
+@pytest.mark.parametrize("taus", [[], [0.0], [0.01, 0.01], [-1], "0.01"])
+def test_bad_soft_taus_are_refused(taus) -> None:
+    with pytest.raises(ValueError, match="soft_taus"):
+        load_voi_config({**VOI, "soft_taus": taus})
+
+
+def test_the_config_reads_the_soft_taus() -> None:
+    assert load_voi_config({**VOI, "soft_taus": [0.003, 0.01]}).soft_taus == (0.003, 0.01)

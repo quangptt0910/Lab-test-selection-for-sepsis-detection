@@ -96,6 +96,106 @@ def fit_panel_voi(
     return PanelVoi(clf, p_constant, reg, g_constant)
 
 
+@dataclass(frozen=True)
+class Hurdle:
+    """E[value | x] for a value >= 0 that is mostly 0: P(value > 0 | x) x E[value | value > 0, x].
+
+    A part fitted on a constant target is stored as that constant (`None` model)."""
+
+    classifier: LGBMClassifier | None
+    p_constant: float
+    regressor: LGBMRegressor | None
+    value_constant: float
+
+    def value(self, X: pd.DataFrame) -> np.ndarray:
+        if self.classifier is None:
+            p = np.full(len(X), self.p_constant)
+        else:
+            p = self.classifier.predict_proba(X)[:, 1]
+        if self.regressor is None:
+            size = np.full(len(X), self.value_constant)
+        else:
+            size = np.asarray(self.regressor.predict(X), dtype=float)
+        return p * size
+
+
+def fit_hurdle(
+    X: pd.DataFrame,
+    value: np.ndarray,
+    *,
+    classifier: Mapping[str, Any],
+    regressor: Mapping[str, Any],
+    seed: int,
+) -> Hurdle:
+    """Fit P(value > 0) on every row and E[value | value > 0] on the rows above 0."""
+    value = np.asarray(value, dtype=float)
+    if len(X) != len(value) or not np.isfinite(value).all() or (value < 0).any():
+        raise ValueError("a hurdle part needs one finite value >= 0 per row")
+    hit = value > 0
+    settings = _lightgbm_settings(seed)
+    if hit.all() or not hit.any():
+        clf, p_constant = None, float(hit.all()) if len(hit) else 0.0
+    else:
+        clf = LGBMClassifier(**classifier, **settings).fit(X, hit.astype(int))
+        p_constant = float(hit.mean())
+    if not hit.any():
+        reg, constant = None, 0.0
+    elif np.ptp(value[hit]) == 0:
+        reg, constant = None, float(value[hit][0])
+    else:
+        reg = LGBMRegressor(**regressor, **settings).fit(X[hit], value[hit])
+        constant = float(value[hit].mean())
+    return Hurdle(clf, p_constant, reg, constant)
+
+
+@dataclass(frozen=True)
+class SignSplitVoi:
+    """VoI = P(available | x) x (E[helpful part | available, x] - E[|harmful part| | available, x]),
+    each part a hurdle (ADR-0011 amendment): the rare +1 hours and the many -0.05 hours are
+    modelled apart instead of averaged by one regressor."""
+
+    available: Hurdle
+    pos: Hurdle
+    neg: Hurdle
+
+    def voi(self, X: pd.DataFrame) -> np.ndarray:
+        return self.available.value(X) * (self.pos.value(X) - self.neg.value(X))
+
+
+def fit_sign_split_voi(
+    X: pd.DataFrame,
+    available: np.ndarray,
+    pos: np.ndarray,
+    neg: np.ndarray,
+    *,
+    classifier: Mapping[str, Any],
+    regressor: Mapping[str, Any],
+    seed: int,
+) -> SignSplitVoi:
+    """`pos` (>= 0) and `neg` (<= 0) are the gain's sign parts, NaN exactly where unavailable
+    (the target table's format). The availability part is a hurdle on `available` (value 1)."""
+    available = np.asarray(available, dtype=int)
+    pos, neg = np.asarray(pos, dtype=float), np.asarray(neg, dtype=float)
+    if not len(X) == len(available) == len(pos) == len(neg):
+        raise ValueError("X, available and the parts need one entry per row")
+    if not np.isin(available, [0, 1]).all():
+        raise ValueError("available must be 0 or 1")
+    hit = available == 1
+    for name, part in (("pos", pos), ("neg", neg)):
+        if np.isfinite(part[~hit]).any():
+            raise ValueError(f"{name} on an unavailable row: the parts are NaN where unavailable")
+        if np.isnan(part[hit]).any():
+            raise ValueError(f"an available row has no {name}")
+    if (pos[hit] < 0).any() or (neg[hit] > 0).any():
+        raise ValueError("pos must be >= 0 and neg <= 0")
+    kwargs = {"classifier": classifier, "regressor": regressor, "seed": seed}
+    return SignSplitVoi(
+        available=fit_hurdle(X, available.astype(float), **kwargs),
+        pos=fit_hurdle(X[hit], pos[hit], **kwargs),
+        neg=fit_hurdle(X[hit], -neg[hit], **kwargs),
+    )
+
+
 # --- The action rule ------------------------------------------------------------------------------
 
 

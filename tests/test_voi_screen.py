@@ -74,7 +74,12 @@ POLICY = yaml.safe_load(Path("configs/voi_policy.yaml").read_text(encoding="utf-
 SMALL = {"n_estimators": 5, "num_leaves": 4, "min_child_samples": 2}
 
 
-def _screen_config(project: dict, voi: Path, id: str = "screen-toy") -> Path:  # noqa: F811
+def _screen_config(
+    project: dict,  # noqa: F811
+    voi: Path,
+    id: str = "screen-toy",
+    override: dict | None = None,
+) -> Path:
     policy = project["root"] / "voi_policy.yaml"
     policy.write_text(yaml.safe_dump(POLICY | {"classifier": SMALL, "regressor": SMALL}))
     path = project["root"] / f"{id}.yaml"
@@ -90,6 +95,7 @@ def _screen_config(project: dict, voi: Path, id: str = "screen-toy") -> Path:  #
                 "bootstrap": {"reps": 5, "seed": 0, "ci": 0.95},
                 "note": "toy",
                 "provenance": "project_assumption",
+                **({"policy_override": override} if override is not None else {}),
             }
         )
     )
@@ -120,6 +126,13 @@ def test_the_screen_writes_every_fit_and_no_log_row(toy) -> None:  # noqa: F811
     assert log.read_text(encoding="utf-8") == before
     with pytest.raises(RunRefusedError, match="exists"):
         _screen(toy, config)
+    # A sign-split arm on a soft target, judged on the same hard gain.
+    arm = _screen_config(
+        toy, voi, id="screen-arm", override={"model": "sign_split", "target": "soft0.01_h12"}
+    )
+    assert _screen(toy, arm) == 0
+    meta = json.loads((out.parent / "screen-arm" / "meta.json").read_text(encoding="utf-8"))
+    assert meta["policy"]["model"] == "sign_split" and meta["true_value"] == "gain_h12"
 
 
 def test_the_screen_refuses_missing_feature_rows(toy, monkeypatch) -> None:  # noqa: F811
@@ -150,6 +163,13 @@ def test_the_screen_config_is_checked() -> None:
         {"bootstrap": {"reps": 1, "seed": 0, "ci": 0.95}},
         {"bootstrap": {"reps": 10, "seed": 0, "ci": 1.5}},
         {"extra": 1},
+        {"true_value": "gain_pos_h12"},
+        {"true_value": "soft0.01_h12"},  # never judged on a soft target (circular)
+        {"policy_override": ["model"]},
+        {"policy_override": {"seed": 3}},  # arms differ in model or target only
     ):
         with pytest.raises(ValueError):
             screen.load_screen_config(raw | change)
+    arm = screen.load_screen_config(raw | {"policy_override": {"model": "sign_split"}})
+    assert arm.policy_override == {"model": "sign_split"}
+    assert screen.load_screen_config(raw).policy_override == {}

@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from sepsis.action.voi import PanelVoi, SignSplitVoi
 from sepsis.data.panels import PANEL_NAMES
 from sepsis.replay.voi_fit import (
     fit_voi_models,
@@ -77,6 +78,9 @@ def test_the_config_is_checked() -> None:
         {"regressor": {"deterministic": False}},
         {"learnability": {"top_share": 1.5}},
         {"extra": 1},
+        {"model": "three_part"},
+        {"target": "gain_pos_h12"},  # a sign part is not a target
+        {"model": "sign_split", "target": "dscore_t1"},  # no sign parts
     ],
 )
 def test_a_bad_config_is_refused(change: dict) -> None:
@@ -201,3 +205,50 @@ def test_learnability_is_toc_at_the_top_share_of_the_oof_voi() -> None:
     true = rows["gain_h12"].to_numpy()
     top = np.argsort(-predicted, kind="stable")[: int(round(0.1 * len(rows)))]
     assert report["top_mean"] == pytest.approx(true[top].mean())
+
+
+# --- Models and targets (ADR-0011 amendment) ------------------------------------------------------
+
+
+def test_the_model_defaults_to_two_parts_and_targets_follow_a_name_pattern() -> None:
+    assert load_voi_policy_config(RAW).model == "two_part"
+    for target in ("gain_h6", "soft0.01_h12", "soft1e-06_h12", "dscore_t1"):
+        assert load_voi_policy_config(RAW | {"target": target}).target == target
+    split = load_voi_policy_config(RAW | {"model": "sign_split", "target": "soft0.01_h12"})
+    assert split.parts == ("soft0.01_pos_h12", "soft0.01_neg_h12")
+
+
+def _with_parts(rows: pd.DataFrame) -> pd.DataFrame:
+    gain = rows["gain_h12"]
+    return rows.assign(gain_pos_h12=gain.clip(lower=0), gain_neg_h12=gain.clip(upper=0))
+
+
+def test_sign_split_fits_a_sign_split_model_per_panel() -> None:
+    rows, folds = _learnable()
+    every = _with_parts(pd.concat([rows.assign(panel=p) for p in PANEL_NAMES], ignore_index=True))
+    split = load_voi_policy_config(RAW | {"model": "sign_split"})
+    models = fit_voi_models(every, ["f"], split)
+    assert all(isinstance(m, SignSplitVoi) for m in models.values())
+    assert np.isfinite(oof_voi(every, folds, ["f"], split)).all()
+    two = fit_voi_models(every, ["f"], load_voi_policy_config(RAW))
+    assert all(isinstance(m, PanelVoi) for m in two.values())
+
+
+def test_a_target_column_the_rows_lack_is_refused() -> None:
+    rows, _ = _learnable()
+    every = pd.concat([rows.assign(panel=p) for p in PANEL_NAMES], ignore_index=True)
+    with pytest.raises(ValueError, match="soft0.01_h12"):
+        fit_voi_models(every, ["f"], load_voi_policy_config(RAW | {"target": "soft0.01_h12"}))
+    with pytest.raises(ValueError, match="gain_pos_h12"):
+        fit_voi_models(every, ["f"], load_voi_policy_config(RAW | {"model": "sign_split"}))
+
+
+def test_learnability_judges_a_soft_target_on_the_hard_gain() -> None:
+    rows, folds = _learnable()
+    # A soft column that is pure noise: judged on itself it would look learnable or not at
+    # random; judged on the hard gain it must match the hard-gain check of the same ranking.
+    soft = rows.assign(**{"soft0.01_h12": rows["gain_h12"]})
+    cfg = load_voi_policy_config(RAW | {"target": "soft0.01_h12"})
+    assert cfg.true_column == "gain_h12"
+    judged = learnability(soft.assign(gain_h12=0.0), folds, ["f"], cfg).iloc[0]
+    assert judged["mean"] == 0.0 and judged["top_mean"] == 0.0

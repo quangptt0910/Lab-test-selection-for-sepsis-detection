@@ -11,6 +11,7 @@ lives outside `sepsis.action`, which receives only the fitted models.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -18,12 +19,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from sepsis.action.voi import PanelVoi, fit_panel_voi
+from sepsis.action.voi import PanelVoi, SignSplitVoi, fit_panel_voi, fit_sign_split_voi
 from sepsis.data.panels import PANEL_NAMES
 from sepsis.risk.gbm import REFUSED_PARAMS
 
 CONFIG_KEYS = {
     "device",
+    "model",
     "target",
     "cooldown_rows",
     "seed",
@@ -32,7 +34,19 @@ CONFIG_KEYS = {
     "learnability",
     "provenance",
 }
-TARGETS = ("gain_h1", "gain_h6", "gain_h12", "dscore_t1")
+OPTIONAL_KEYS = {"model"}  # default two_part, so configs before the sign split stay valid
+MODELS = ("two_part", "sign_split")
+# A gain (hard or soft) at a horizon, or the t + 1 score change (ADR-0010 and its amendment).
+GAIN_TARGET = re.compile(r"^(?P<stem>gain|soft[0-9.e+-]+)_h(?P<h>[0-9]+)$")
+
+
+def check_target(name: str) -> str:
+    """`name` if it names a VoI target column (`gain_h<h>`, `soft<tau>_h<h>`, `dscore_t1`)."""
+    if not (name == "dscore_t1" or GAIN_TARGET.match(str(name))):
+        raise ValueError(f"target must be gain_h<h>, soft<tau>_h<h> or dscore_t1, got {name!r}")
+    return str(name)
+
+
 ROW_KEYS = ["patient_id", "t", "panel"]
 
 
@@ -41,11 +55,33 @@ class VoiPolicyConfig:
     """`configs/voi_policy.yaml`, checked."""
 
     target: str
+    model: str
     cooldown_rows: int
     seed: int
     classifier: dict[str, Any]
     regressor: dict[str, Any]
     top_share: float
+
+    @property
+    def parts(self) -> tuple[str, str]:
+        """The sign-part columns of the target (sign_split)."""
+        found = GAIN_TARGET.match(self.target)
+        if found is None:
+            raise ValueError(f"{self.target!r} has no sign parts")
+        stem, h = found["stem"], found["h"]
+        return f"{stem}_pos_h{h}", f"{stem}_neg_h{h}"
+
+    @property
+    def true_column(self) -> str:
+        """What the learnability check judges on: the hard gain at the target's horizon (a soft
+        target is a training signal only), or `dscore_t1` itself."""
+        found = GAIN_TARGET.match(self.target)
+        return self.target if found is None else f"gain_h{found['h']}"
+
+    @property
+    def columns(self) -> list[str]:
+        """The target columns a fit reads."""
+        return ["available", *(self.parts if self.model == "sign_split" else [self.target])]
 
 
 def _params(value: Any, what: str) -> dict[str, Any]:
@@ -58,12 +94,16 @@ def _params(value: Any, what: str) -> dict[str, Any]:
 
 
 def load_voi_policy_config(raw: Mapping[str, Any]) -> VoiPolicyConfig:
-    if not isinstance(raw, Mapping) or set(raw) != CONFIG_KEYS:
-        raise ValueError(f"the VoI policy config needs exactly the keys {sorted(CONFIG_KEYS)}")
+    if not isinstance(raw, Mapping) or not CONFIG_KEYS - OPTIONAL_KEYS <= set(raw) <= CONFIG_KEYS:
+        raise ValueError(f"the VoI policy config needs the keys {sorted(CONFIG_KEYS)}")
     if raw["device"] != "cpu":
         raise ValueError("device: only cpu (the installed LightGBM has no GPU build, ADR-0011)")
-    if raw["target"] not in TARGETS:
-        raise ValueError(f"target must be one of {list(TARGETS)}, got {raw['target']!r}")
+    target = check_target(raw["target"])
+    model = raw.get("model", "two_part")
+    if model not in MODELS:
+        raise ValueError(f"model must be one of {list(MODELS)}, got {model!r}")
+    if model == "sign_split" and not GAIN_TARGET.match(target):
+        raise ValueError(f"sign_split needs a gain target with sign parts, got {target!r}")
     cooldown, seed = raw["cooldown_rows"], raw["seed"]
     for name, value in (("cooldown_rows", cooldown), ("seed", seed)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -75,7 +115,8 @@ def load_voi_policy_config(raw: Mapping[str, Any]) -> VoiPolicyConfig:
     if isinstance(share, bool) or not isinstance(share, int | float) or not 0 < share < 1:
         raise ValueError(f"learnability.top_share must be in (0, 1), got {share!r}")
     return VoiPolicyConfig(
-        target=str(raw["target"]),
+        target=target,
+        model=str(model),
         cooldown_rows=cooldown,
         seed=seed,
         classifier=_params(raw["classifier"], "classifier"),
@@ -120,20 +161,23 @@ def training_rows(
     return rows.drop(columns="_merge").reset_index(drop=True)
 
 
-def _fit(part: pd.DataFrame, columns: Sequence[str], cfg: VoiPolicyConfig) -> PanelVoi:
-    return fit_panel_voi(
-        part[list(columns)],
-        part["available"].to_numpy(dtype=int),
-        part[cfg.target].to_numpy(dtype=float),
-        classifier=cfg.classifier,
-        regressor=cfg.regressor,
-        seed=cfg.seed,
-    )
+def _fit(
+    part: pd.DataFrame, columns: Sequence[str], cfg: VoiPolicyConfig
+) -> PanelVoi | SignSplitVoi:
+    missing = [c for c in cfg.columns if c not in part.columns]
+    if missing:
+        raise ValueError(f"the training rows have no {missing}; rebuild the VoI targets")
+    X, available = part[list(columns)], part["available"].to_numpy(dtype=int)
+    kwargs = {"classifier": cfg.classifier, "regressor": cfg.regressor, "seed": cfg.seed}
+    if cfg.model == "sign_split":
+        pos, neg = (part[c].to_numpy(dtype=float) for c in cfg.parts)
+        return fit_sign_split_voi(X, available, pos, neg, **kwargs)
+    return fit_panel_voi(X, available, part[cfg.target].to_numpy(dtype=float), **kwargs)
 
 
 def fit_voi_models(
     rows: pd.DataFrame, feature_columns: Sequence[str], cfg: VoiPolicyConfig
-) -> dict[str, PanelVoi]:
+) -> dict[str, PanelVoi | SignSplitVoi]:
     """One two-part model per panel, fitted on that panel's training rows."""
     models = {}
     for panel in PANEL_NAMES:
@@ -190,7 +234,7 @@ def learnability(
             continue
         part = rows[mask].reset_index(drop=True)
         predicted = every[mask]
-        true = part[cfg.target].fillna(0.0).to_numpy(dtype=float)
+        true = part[cfg.true_column].fillna(0.0).to_numpy(dtype=float)
         top = max(1, int(round(cfg.top_share * len(part))))
         order = np.argsort(-predicted, kind="stable")[:top]
         mean, top_mean = float(true.mean()), float(true[order].mean())

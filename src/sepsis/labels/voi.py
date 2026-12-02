@@ -7,6 +7,11 @@ two views of the same record, both as recorded and unmasked except for P:
 
     gain_h = sum over s = t+1 .. min(t+h, n-1) of (U1 - U0)_s * (alarm_with,s - alarm_without,s)
 
+Beside it (ADR-0010 amendment): its sign parts at the largest horizon (`gain_pos`, the sum of the
+positive hours, and `gain_neg`, of the negative ones), and soft gains, where each alarm is replaced
+by sigma((score - threshold) / tau): the expected alarm under logistic noise of scale tau on the
+score. Soft gains have sign parts too.
+
 The targets read the whole record, the future and U1 - U0: they are labels, never features, and no
 policy may import this module (`tests/test_import_guard.py`).
 
@@ -36,6 +41,7 @@ CONFIG_KEYS = {
     "decision_every_rows",
     "seed",
     "chunk_patients",
+    "soft_taus",
     "refit_check",
     "costs",
     "provenance",
@@ -57,6 +63,7 @@ class VoiConfig:
     decision_every_rows: int
     seed: int
     chunk_patients: int
+    soft_taus: tuple[float, ...]
     refit_check: dict[str, float]  # atol, max_share_off, max_abs_diff
     costs: dict[str, float]
     provenance: str
@@ -89,6 +96,14 @@ def load_voi_config(raw: Mapping[str, Any]) -> VoiConfig:
     seed = raw["seed"]
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         raise ValueError(f"seed must be a non-negative integer, got {seed!r}")
+    taus = raw["soft_taus"]
+    if (
+        not isinstance(taus, list)
+        or not taus
+        or not all(isinstance(x, int | float) and not isinstance(x, bool) and x > 0 for x in taus)
+        or len(set(taus)) != len(taus)
+    ):
+        raise ValueError(f"soft_taus must be a non-empty list of distinct positive numbers: {taus}")
     check = raw["refit_check"]
     if not isinstance(check, Mapping) or set(check) != set(REFIT_CHECK_KEYS):
         raise ValueError(f"refit_check needs exactly the keys {list(REFIT_CHECK_KEYS)}")
@@ -104,6 +119,7 @@ def load_voi_config(raw: Mapping[str, Any]) -> VoiConfig:
         decision_every_rows=_positive_int(raw["decision_every_rows"], "decision_every_rows"),
         seed=seed,
         chunk_patients=_positive_int(raw["chunk_patients"], "chunk_patients"),
+        soft_taus=tuple(float(x) for x in taus),
         refit_check={name: float(check[name]) for name in REFIT_CHECK_KEYS},
         costs={name: float(costs[name]) for name in PANEL_NAMES},
         provenance=str(raw["provenance"]),
@@ -257,6 +273,26 @@ def counterfactual_features(
 # --- The gain -------------------------------------------------------------------------------------
 
 
+def soft_name(tau: float) -> str:
+    """The column stem of the soft gain at `tau`, e.g. `soft0.01`."""
+    return f"soft{tau:g}"
+
+
+def target_columns(horizons: Sequence[int], soft_taus: Sequence[float] = ()) -> list[str]:
+    """Every value column of a target row, in table order: the gains per horizon and the sign
+    parts at the largest, then the same for each soft gain, then the t + 1 statistics."""
+    top = max(horizons)
+    columns = []
+    for stem in ["gain", *(soft_name(tau) for tau in soft_taus)]:
+        columns += [f"{stem}_h{h}" for h in horizons]
+        columns += [f"{stem}_pos_h{top}", f"{stem}_neg_h{top}"]
+    return [*columns, *TARGET_STATS]
+
+
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    return 0.5 * (1.0 + np.tanh(0.5 * x))
+
+
 def gains(
     keys: pd.DataFrame,
     score_with: np.ndarray,
@@ -265,11 +301,13 @@ def gains(
     *,
     threshold: float,
     horizons: Sequence[int],
+    soft_taus: Sequence[float] = (),
 ) -> pd.DataFrame:
-    """`patient_id, t, gain_h<h>..., dscore_t1, score_without_t1, alarm_without_t1`, one row per
-    decision row, from the scores of its rows s = t+1 .. in both views.
+    """`patient_id, t` and the `target_columns`, one row per decision row, from the scores of its
+    rows s = t+1 .. in both views.
 
-    Alarm = score > threshold, strictly (ADR-0007)."""
+    Alarm = score > threshold, strictly (ADR-0007); the soft alarm is sigmoid((score - threshold)
+    / tau)."""
     score_with = np.asarray(score_with, dtype=float)
     score_without = np.asarray(score_without, dtype=float)
     utility_diff = np.asarray(utility_diff, dtype=float)
@@ -281,17 +319,20 @@ def gains(
     if (ahead < 1).any():
         raise ValueError("gains takes the rows after the decision row only")
     flip = (score_with > threshold).astype(int) - (score_without > threshold).astype(int)
-    table = keys[DECISION_KEYS].assign(_ahead=ahead, _value=flip * utility_diff)
-    group = table.groupby(DECISION_KEYS, sort=True)
-    out = group.size().rename("_n").reset_index()[DECISION_KEYS]
-    for h in horizons:
-        summed = (
-            table["_value"]
-            .where(table["_ahead"] <= h, 0.0)
-            .groupby([table["patient_id"], table["t"]], sort=True)
-            .sum()
-        )
-        out[f"gain_h{h}"] = summed.to_numpy()
+    values = {"gain": flip * utility_diff}
+    for tau in soft_taus:
+        with_, without = (score_with - threshold) / tau, (score_without - threshold) / tau
+        values[soft_name(tau)] = (_sigmoid(with_) - _sigmoid(without)) * utility_diff
+    by = [keys["patient_id"].to_numpy(), keys["t"].to_numpy()]
+    out = keys[DECISION_KEYS].groupby(DECISION_KEYS, sort=True).size().reset_index()[DECISION_KEYS]
+    top = max(horizons)
+    for stem, value in values.items():
+        for h in horizons:
+            within = np.where(ahead <= h, value, 0.0)
+            out[f"{stem}_h{h}"] = pd.Series(within).groupby(by, sort=True).sum().to_numpy()
+        within = np.where(ahead <= top, value, 0.0)
+        for part, kept in (("pos", np.maximum(within, 0.0)), ("neg", np.minimum(within, 0.0))):
+            out[f"{stem}_{part}_h{top}"] = pd.Series(kept).groupby(by, sort=True).sum().to_numpy()
     first = ahead == 1
     t1 = keys.loc[first, DECISION_KEYS].assign(
         dscore_t1=np.abs(score_with - score_without)[first],
@@ -302,12 +343,16 @@ def gains(
 
 
 def panel_targets(
-    available: pd.DataFrame, found: pd.DataFrame, panel: str, horizons: Sequence[int]
+    available: pd.DataFrame,
+    found: pd.DataFrame,
+    panel: str,
+    horizons: Sequence[int],
+    soft_taus: Sequence[float] = (),
 ) -> pd.DataFrame:
     """The target rows of one panel: every decision row with `available`, and the gains and
     scores where available (NaN elsewhere: a request there reveals nothing, ADR-0010 §4)."""
     mine = available[available["panel"] == panel].reset_index(drop=True)
-    columns = [*(f"gain_h{h}" for h in horizons), *TARGET_STATS]
+    columns = target_columns(horizons, soft_taus)
     out = mine.merge(found[[*DECISION_KEYS, *columns]], on=DECISION_KEYS, how="left")
     unavailable = out["available"].to_numpy() == 0
     out[columns] = out[columns].astype(float)

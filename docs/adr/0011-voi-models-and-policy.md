@@ -56,3 +56,9 @@ M6-2 turns them into a policy that orders a panel or WAITs, replayed through the
 - **Repeated replays refit.** Every replay refits 14 models per fold plan (98 per run). That costs seconds per fit, so a λ sweep pays mostly for the replay, not the fits.
 - **Availability may transfer badly across hospitals.** It is ordering behaviour. The A → B vs B → A gap, and the learnability check per setup, show how much.
 - **The burden is capped.** One panel per hour and a cooldown cap it at 24 orders per patient-day. Eligibility lowers it further.
+
+## Amendment: the sign-split model and target names (after `voi-screen-001`)
+- **Target name.** `target` in `configs/voi_policy.yaml` is any target column (`gain_h<h>`, `soft<τ>_h<h>`, `dscore_t1`; ADR-0010 amendment), checked by name pattern. A fit refuses a column its rows lack.
+- **`model: two_part` (default) or `sign_split`.** The sign split is VoI = P(available) × [P(pos > 0)·E[pos | pos > 0] − P(neg < 0)·E[|neg| | neg < 0]]. It uses five LightGBM models per panel, each part a hurdle fitted on the available rows (`Hurdle`, `SignSplitVoi` in `sepsis.action.voi`). It needs a gain target with sign parts. The policy calls only `voi(X)`, so the action rule, eligibility and replay are unchanged.
+- **Screen arms.** A screen config may carry `policy_override`, limited to `model` and `target` so arms stay like for like (same seed and parameters). One config describes one arm. Every arm is judged on the hard `gain_h12`: `true_value` refuses a soft target. Likewise the learnability check in `voi_check.json` judges a soft-trained policy on the hard gain at its horizon.
+- **λ.** With a soft target, VoI is in soft-gain units, so λ is a threshold on that scale and no longer a price in utility points. M6-3 compares arms on the utility against labs per patient-day, never at one shared λ.

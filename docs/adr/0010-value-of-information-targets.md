@@ -42,3 +42,11 @@ M5-2 set the reference points on b2-001: ALL and AS_RECORDED give the same utili
 - The targets measure one request against "not checked in its window", with no later requests. The policy in replay acts in states the targets do not cover (after its own requests); M6-3's replay is the test of whether that matters.
 - The gain is sparse: it is non-zero only where an alarm flips. If it is too sparse to learn, `dscore_t1` is the fallback, decided in M6-2 from the summary counts.
 - Cost: each decision row becomes a copy of the record up to t + 12, and each copy is built for 7 panels × 2 views. Features are built once per chunk of patients and shared by every model that scores them.
+
+## Amendment: sign parts and soft gains (after `voi-screen-001`)
+The screen of M6-2's models (ADR-0011 §5 amendment) ranked rows slightly worse than random on `gain_h12`: 36 of 49 AUTOC estimates below 0. The reading (`docs/research/voi-gain-target-alternatives.md`) is that one regressor averages the rare +1 hours with the many −0.05 hours. So the target table gains two kinds of columns, both labels like the rest:
+- **Sign parts at the largest horizon:** `gain_pos_h12` = Σ max(v_s, 0) and `gain_neg_h12` = Σ min(v_s, 0), with v_s = (U1 − U0)_s × (alarm_with,s − alarm_without,s). So `gain_h12 = pos + neg`. They let a model learn helpful and harmful flips apart.
+- **Soft gains** `soft<τ>_h<h>`, and their sign parts at h12, for each τ in `soft_taus` (`configs/voi.yaml`: 0.003, 0.01, 0.03; `project_assumption`). Each alarm is replaced by σ((score − threshold)/τ). That is the expected alarm under logistic noise of scale τ on the score (the perturbed-optimizer reading, Berthet et al. 2020). So τ is a score-noise scale: score std is about 0.07 and thresholds about 0.01. A tiny τ gives back the hard gain; moves far from the threshold count about 0.
+- **`labels/voi.py` is now part of the target key.** Before, a change to the gain code would have been served from an older cache.
+
+Every arm is still judged on the hard `gain_h12`, the value the scorer pays. A soft target is a training signal, never the measure.

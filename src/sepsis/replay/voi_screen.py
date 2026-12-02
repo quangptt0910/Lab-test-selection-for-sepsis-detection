@@ -2,10 +2,11 @@
 
     uv run python -m sepsis.replay.voi_screen configs/voi_screen.yaml [--allow-dirty]
 
-For every fit a VoI replay makes (A_to_B, B_to_A, mix outer fold k), the same training rows
-(`training_rows`) and the same out-of-fold VoI as the learnability check (`oof_voi`), judged on a
-fixed true value (`true_value`, the hard gain where available and 0 where not), whatever target
-the models were trained on:
+One screen is one arm: the VoI models of `policy_config`, with `policy_override` (e.g. another
+`model` or `target`) merged on top. For every fit a VoI replay makes (A_to_B, B_to_A, mix outer
+fold k), the same training rows (`training_rows`) and the same out-of-fold VoI as the
+learnability check (`oof_voi`), judged on a fixed true value (`true_value`, the hard gain where
+available and 0 where not), whatever target the models were trained on:
 - per panel: the TOC curve at `toc_q` and the AUTOC (`sepsis.eval.rate`), with CIs from
   resampling patients; verdict `learnable` (AUTOC CI above 0), `harmful` (below 0),
   `underpowered` (covers 0) or `no_value` (the true value is the same on every row, so no
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 import time
@@ -50,7 +52,12 @@ from sepsis.eval.run_experiment import (
 )
 from sepsis.labels.build_voi_features import load_voi_inputs
 from sepsis.labels.voi import load_voi_config
-from sepsis.replay.voi_fit import TARGETS, load_voi_policy_config, oof_voi, training_rows
+from sepsis.replay.voi_fit import (
+    check_target,
+    load_voi_policy_config,
+    oof_voi,
+    training_rows,
+)
 
 CONFIG_KEYS = {
     "id",
@@ -62,7 +69,13 @@ CONFIG_KEYS = {
     "bootstrap",
     "note",
     "provenance",
+    "policy_override",
 }
+OPTIONAL_KEYS = {"policy_override"}
+# An arm differs from its policy config in model or target only, so arms stay like for like.
+OVERRIDE_KEYS = {"model", "target"}
+# Arms are judged on what the scorer pays: a hard gain (or dscore_t1), never a soft target.
+HARD_TRUE_VALUE = re.compile(r"^gain_h[0-9]+$|^dscore_t1$")
 
 
 @dataclass(frozen=True)
@@ -78,13 +91,17 @@ class ScreenConfig:
     reps: int
     seed: int
     ci: float
+    policy_override: dict[str, Any]
 
 
 def load_screen_config(raw: Mapping[str, Any]) -> ScreenConfig:
-    if not isinstance(raw, Mapping) or set(raw) != CONFIG_KEYS:
-        raise ValueError(f"the VoI screen config needs exactly the keys {sorted(CONFIG_KEYS)}")
-    if raw["true_value"] not in TARGETS:
-        raise ValueError(f"true_value must be one of {list(TARGETS)}, got {raw['true_value']!r}")
+    if not isinstance(raw, Mapping) or not CONFIG_KEYS - OPTIONAL_KEYS <= set(raw) <= CONFIG_KEYS:
+        raise ValueError(f"the VoI screen config needs the keys {sorted(CONFIG_KEYS)}")
+    if not HARD_TRUE_VALUE.match(str(check_target(raw["true_value"]))):
+        raise ValueError(f"true_value must be a hard gain_h<h> or dscore_t1: {raw['true_value']!r}")
+    override = raw.get("policy_override", {})
+    if not isinstance(override, Mapping) or not set(override) <= OVERRIDE_KEYS:
+        raise ValueError(f"policy_override may set only {sorted(OVERRIDE_KEYS)}")
     qs = raw["toc_q"]
     if (
         not isinstance(qs, list)
@@ -115,6 +132,7 @@ def load_screen_config(raw: Mapping[str, Any]) -> ScreenConfig:
         reps=int(boot["reps"]),
         seed=int(boot["seed"]),
         ci=float(boot["ci"]),
+        policy_override=dict(override),
     )
 
 
@@ -228,7 +246,7 @@ def main(
 
     # 1. Refuse before any computation.
     cfg = load_screen_config(load_yaml(args.config))
-    policy = load_voi_policy_config(load_yaml(cfg.policy_config))
+    policy = load_voi_policy_config({**load_yaml(cfg.policy_config), **cfg.policy_override})
     targets_cfg = load_voi_config(load_yaml(cfg.targets_config))
     if targets_cfg.source_run != cfg.source_run:
         raise RunRefusedError(
@@ -321,7 +339,7 @@ def main(
         "source_run": cfg.source_run,
         "target_key": inputs.target_dir.name,
         "feature_key": inputs.feature_dir.name,
-        "policy_target": policy.target,
+        "policy": {"model": policy.model, "target": policy.target},
         "true_value": cfg.true_value,
         "sha": f"{sha}-dirty" if dirty else sha,
         "dirty": dirty,

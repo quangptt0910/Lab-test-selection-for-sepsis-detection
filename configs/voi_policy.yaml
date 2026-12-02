@@ -10,6 +10,7 @@
 
 device: cpu             # the installed LightGBM wheel has no GPU build (ADR-0011)
 target: gain_h12        # the default horizon (ADR-0010 §2); dscore_t1 only if gains prove unlearnable
+model: two_part   # two_part: P(available) x E[target | available]; sign_split: hurdles on the target's sign parts (ADR-0011 amendment)
 cooldown_rows: 12       # after its own request of P, the policy waits this many rows before P again
 seed: 0                 # both LightGBM models of every panel
 

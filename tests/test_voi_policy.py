@@ -11,9 +11,11 @@ from test_replay_engine import _columns, _replay
 from sepsis.action.policy import Step
 from sepsis.action.voi import (
     PanelVoi,
+    SignSplitVoi,
     VoiPolicy,
     eligible_panels,
     fit_panel_voi,
+    fit_sign_split_voi,
     select_action,
     select_actions,
 )
@@ -155,6 +157,59 @@ def test_a_gain_on_an_unavailable_row_is_refused() -> None:
     gain[np.flatnonzero(available == 0)[0]] = 0.5
     with pytest.raises(ValueError, match="unavailable"):
         fit_panel_voi(X, available, gain, classifier=PARAMS, regressor=PARAMS, seed=0)
+
+
+# --- The sign-split model -------------------------------------------------------------------------
+
+
+def _signed_rows(n: int = 600, seed: int = 0):
+    """Available iff a > 0. Where available: b > 1 helps (+1 per row), b < -1 harms (-0.05),
+    in between nothing. The hard gain's sign parts follow."""
+    rng = np.random.default_rng(seed)
+    X = pd.DataFrame({"a": rng.normal(size=n), "b": rng.normal(size=n)})
+    available = (X["a"] > 0).astype(int).to_numpy()
+    b = X["b"].to_numpy()
+    pos = np.where(available == 1, np.where(b > 1, 1.0, 0.0), np.nan)
+    neg = np.where(available == 1, np.where(b < -1, -0.05, 0.0), np.nan)
+    return X, available, pos, neg
+
+
+def test_sign_split_voi_values_help_above_and_harm_below_zero() -> None:
+    X, available, pos, neg = _signed_rows()
+    model = fit_sign_split_voi(X, available, pos, neg, classifier=PARAMS, regressor=PARAMS, seed=0)
+    assert isinstance(model, SignSplitVoi)
+    voi = model.voi(X)
+    hit = available == 1
+    helps, harms = hit & (X["b"] > 1.5).to_numpy(), hit & (X["b"] < -1.5).to_numpy()
+    assert voi[helps].mean() > 0.3
+    assert voi[harms].mean() < 0
+    assert voi[helps].mean() > voi[hit & (np.abs(X["b"]) < 0.5).to_numpy()].mean()
+
+
+def test_sign_split_voi_is_availability_times_helpful_minus_harmful() -> None:
+    X, available, pos, neg = _signed_rows()
+    model = fit_sign_split_voi(X, available, pos, neg, classifier=PARAMS, regressor=PARAMS, seed=0)
+    expected = model.available.value(X) * (model.pos.value(X) - model.neg.value(X))
+    np.testing.assert_allclose(model.voi(X), expected)
+
+
+def test_sign_split_parts_that_never_happen_are_constants() -> None:
+    X, available, pos, _ = _signed_rows()
+    no_harm = np.where(available == 1, 0.0, np.nan)
+    model = fit_sign_split_voi(
+        X, available, pos, no_harm, classifier=PARAMS, regressor=PARAMS, seed=0
+    )
+    assert model.neg.classifier is None and model.neg.regressor is None
+    np.testing.assert_array_equal(model.neg.value(X), np.zeros(len(X)))
+
+
+def test_sign_split_refuses_parts_of_the_wrong_sign_or_on_unavailable_rows() -> None:
+    X, available, pos, neg = _signed_rows()
+    for bad_pos, bad_neg in ((-np.abs(pos), neg), (pos, -neg), (np.nan_to_num(pos), neg)):
+        with pytest.raises(ValueError):
+            fit_sign_split_voi(
+                X, available, bad_pos, bad_neg, classifier=PARAMS, regressor=PARAMS, seed=0
+            )
 
 
 # --- The policy: view only ------------------------------------------------------------------------
