@@ -10,6 +10,11 @@
   - Its argmax panel beats a random one significantly in 4 of 7 fits.
   - It reaches about 2.5× a random panel's value, but only about 5% of the oracle's.
 - **Replay of 006 (`r-voi-002`, λ = 0, §6).** It orders 26% fewer labs than `r-voi-001` (8.0 against 10.8 per patient-day) and loses utility in three of four setups (−0.004 to −0.019). Not a clear improvement: the screen gain mostly did not carry into replay.
+- **Base-state screen and the λ sweep (§8).**
+  - Base masking (`voi-screen-007`) gives no ranking signal: the argmax panel is no better than a random one.
+  - The λ curve of arm 006 beats AS_RECORDED only in B→A, at λ = 0 (single seed, within the seed spread).
+  - It is flat at NONE in A→B and plateaus below AS_RECORDED in mix from about 2–3 labs per patient-day.
+  - VoI detects fewer septic patients in time than all labs in every setup.
 - **Not a keep decision.**
 
 **Conditions:**
@@ -165,3 +170,71 @@ With 49 uncorrected 95% intervals, about 2.5 verdicts outside 0 are expected by 
 ## 7. Next
 1. **The base-state fix:** train the VoI models on states where the other panels are partly hidden, as in replay, and fold soft τ ∈ {0.1, 0.3} into the same rebuild. Judged by replay only, because it also changes the screen's true value.
 2. **The λ sweep (M6-3):** place each arm on the utility against labs per patient-day plane next to AS_RECORDED.
+
+**Status after §8:** item 1 was built and screened, but its replay (`r-voi-003`) was not run (§8.1). Item 2 is §8.2.
+
+## 8. Base masking screen, clinical measures and the λ sweep (M6-3)
+
+### 8.1 Base masking: `voi-screen-007`
+**Run:** commit `39f48cc`; `build_voi` and `build_voi_features` on `configs/voi_masked.yaml` (p = 0.7), then `uv run python -m sepsis.replay.voi_screen configs/voi_screen_007.yaml` (arm 006 on the masked cache). The 30 refitted risk models reproduced the run's out-of-fold scores.
+
+| Screen | Mean AUTOC | AUTOC > 0 | Lift CI > 0 | Picked / random / oracle |
+|---|---|---|---|---|
+| 006 (unmasked) | +0.00009 | 24/49 | 4/7 | 0.00233 / 0.00094 / 0.0427 |
+| 007 (masked) | −0.00021 | 15/49 | 0/7 | 0.00166 / 0.00173 / 0.0440 |
+
+- Verdicts: 41 underpowered, 5 harmful, 3 learnable; about 2.5 would fall outside 0 by chance.
+- The true value differs (the masked-state gain), so the rows are not directly comparable. Still, no evidence that masking helps the model rank. The replay `r-voi-003` was left unrun, pending the owner.
+
+### 8.2 New replay measures
+Every replay's `scores.json` now carries (`sepsis.replay.clinical`, commit `0cdf669`):
+- **Lead time:** a septic patient is *detected* when its first alarm at dt ≥ −12 falls at dt ≤ 3; `lead_detected_share`, lead hours (capped at 12, so the median rarely separates policies), the share alarmed before dt −12, and false alarms per non-septic patient-day.
+- **Onset agreement:** per panel, among septic patients, the share where clinicians recorded the panel in [dt −12, dt +3], the share where the policy requested it, and recall (both ÷ clinician).
+- Earlier runs were backfilled with `uv run python -m sepsis.replay.clinical b2-001 r-voi-001 r-voi-002`.
+
+### 8.3 The λ sweep of arm 006
+**Runs:** `configs/replay_voi_004.yaml` … `007.yaml`, commits `5f570c1` (004 logged), `ec36df5` (005–007 configs), `b373f1d`, `9dd8403`, `c3141a2`. Each is arm 006 on `configs/voi.yaml` (unmasked; the cache was rebuilt under its new key). One LOG row each.
+
+**Deviation from the plan:** `r-voi-004` set λ per fit to the training-side q = 0.5 quantile of the best out-of-fold VoI per cost: 0.0060 (A→B), 0.0029 (B→A), 0.0031–0.0044 (mix folds). That left only 0.4 labs per patient-day, so q = 0.75 / 0.9 / 0.95 would all have sat at NONE. 005–007 use a fixed λ of 0.0005 / 0.001 / 0.002 instead, **chosen after seeing 004's burden**: these points draw a curve; none is a frozen M6-3 λ.
+
+**Utility / labs per patient-day** (LOG rows):
+
+| Point | A→B | B→A | mix→A | mix→B |
+|---|---|---|---|---|
+| NONE (`r-none-001`) | 0.268 / 0 | 0.166 / 0 | 0.337 / 0 | 0.262 / 0 |
+| q 0.5 (`r-voi-004`) | 0.267 / 0.5 | 0.173 / 0.2 | 0.349 / 0.7 | 0.269 / 0.4 |
+| λ 0.002 (`r-voi-007`) | 0.270 / 2.8 | 0.190 / 0.8 | 0.366 / 1.8 | 0.274 / 1.0 |
+| λ 0.001 (`r-voi-006`) | 0.270 / 4.0 | 0.241 / 2.2 | 0.383 / 3.3 | 0.295 / 2.0 |
+| λ 0.0005 (`r-voi-005`) | 0.270 / 4.9 | 0.290 / 4.1 | 0.384 / 4.5 | 0.294 / 3.2 |
+| λ 0 (`r-voi-002`) | 0.270 / 9.0 | **0.320 / 8.5** | 0.385 / 7.2 | 0.296 / 7.2 |
+| `r-voi-001` (arm 001, λ 0) | 0.274 / 11.5 | **0.319 / 11.5** | 0.396 / 9.9 | 0.315 / 10.2 |
+| AS_RECORDED (`r-asrec-001`) | 0.309 / 9.1 | 0.314 / 14.1 | 0.426 / 14.1 | 0.363 / 9.1 |
+
+**Detected share / false alarms per non-septic patient-day** (`scores.json`; b2-001, 001, 002 from the backfill):
+
+| Run | A→B | B→A | mix→A | mix→B |
+|---|---|---|---|---|
+| b2-001 (= ALL = AS_RECORDED) | 0.665 / 1.60 | 0.899 / 6.80 | 0.828 / 3.07 | 0.757 / 1.86 |
+| `r-voi-001` | 0.594 / 1.50 | 0.814 / 4.21 | 0.746 / 2.00 | 0.628 / 1.24 |
+| `r-voi-002` (λ 0) | 0.556 / 1.33 | 0.784 / 3.60 | 0.702 / 1.62 | 0.571 / 1.07 |
+| `r-voi-005` (λ 0.0005) | 0.544 / 1.30 | 0.705 / 2.86 | 0.700 / 1.54 | 0.566 / 0.99 |
+| `r-voi-006` (λ 0.001) | 0.539 / 1.25 | 0.614 / 2.20 | 0.692 / 1.48 | 0.556 / 0.92 |
+| `r-voi-007` (λ 0.002) | 0.538 / 1.23 | 0.540 / 1.74 | 0.669 / 1.40 | 0.535 / 0.86 |
+| `r-voi-004` (q 0.5) | 0.549 / 1.38 | 0.514 / 1.62 | 0.640 / 1.31 | 0.510 / 0.81 |
+
+**Reading:**
+- **B→A** is the only setup where labs chosen by VoI pay off steadily, and the only one where VoI beats AS_RECORDED: 0.320 at 8.5 labs against 0.314 at 14.1. The margin (+0.006) is far inside the b2 seed spread (0.031, rows b2-001/011/012), so it is not established.
+- **A→B is flat:** 0.267–0.274 from 0.5 to 11.5 labs, at NONE's level; detection stays at 0.54–0.55. The policy's labs do not move the B patients' alarms, while clinicians' labs are worth +0.041.
+- **Mix plateaus:** about 0.384 (A) and 0.295 (B) from 2–3 labs on, 0.030 and 0.048 below AS_RECORDED.
+- **Fewer labs, fewer alarms:** detection and false alarms fall together; part of what VoI gives up in B→A is alarm volume (b2-001 raises 6.8 false alarms per non-septic patient-day there), so the frozen threshold matters too.
+- **Repeating failures:** TROPONIN recall near onset is 0 in every swept run, and COAG recall is at most 0.29. The hospital-B setups (A→B, mix→B) have the highest unavailable rates at every λ. The learnability check fails 24 of 49 fits, yet B→A, which fails 6 of 7 panels, is the setup where VoI does best, so the check does not predict replay utility.
+
+**Success signal:** partly met. VoI matches AS_RECORDED at fewer labs in 1 of 4 setups (needed 2), and the curve shows where it falls short (hospital-B evaluation; mix plateau).
+
+**Limits:** single seed for every VoI replay; the λ grid was set after 004 on the eval side; lead hours are capped at 12.
+
+## 9. Next (owner's choice)
+1. **Reduction framing** (`docs/research/lab-ordering-methods.md`, recommendation 1): start from the clinicians' recorded orders and learn which to drop, sweeping λ down from AS_RECORDED. It removes unavailable requests and is where replay evaluation is unbiased.
+2. **Model-based dense VoI** (recommendation 2): forecast each panel's value, push samples through the frozen risk model, and train on the expected alarm-flip gain.
+3. **Run `r-voi-003`** (base masking) to close §8.1, or drop it.
+4. **Seed repeats** of `r-voi-002` and AS_RECORDED in B→A, if the B→A win is to be claimed.
