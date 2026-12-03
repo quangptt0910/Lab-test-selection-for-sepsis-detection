@@ -477,13 +477,19 @@ def test_lambda_never_uses_the_patients_a_fit_replays(monkeypatch) -> None:
 
 def test_the_lambda_sweep_differs_from_r_voi_002_in_lambda_only() -> None:
     old = cli.load_replay_config(Path("configs/replay_voi_002.yaml"))
-    sweep = {"004": 0.5, "005": 0.75, "006": 0.9, "007": 0.95}
-    for number, q in sweep.items():
+    # 004 sets lambda by a training-side quantile; 005-007 by a fixed grid (set after 004).
+    sweep = {
+        "004": {"lambda_quantile": 0.5},
+        "005": {"lambda": 0.0005},
+        "006": {"lambda": 0.001},
+        "007": {"lambda": 0.002},
+    }
+    for number, price in sweep.items():
         new = cli.load_replay_config(Path(f"configs/replay_voi_{number}.yaml"))
         assert new["policies"] == {"VOI": f"r-voi-{number}"}
         assert new["voi"] == {
             **{k: v for k, v in old["voi"].items() if k != "lambda"},
-            "lambda_quantile": q,
+            **price,
         }
         assert new["voi"]["targets_config"] == "configs/voi.yaml"  # unmasked, like r-voi-002
         assert new["source_run"] == old["source_run"]
