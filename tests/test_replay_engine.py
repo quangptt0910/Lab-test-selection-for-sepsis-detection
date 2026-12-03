@@ -329,3 +329,49 @@ def test_bad_policy_answers_are_refused() -> None:
         _replay(toy_record(), Unknown())
     with pytest.raises(ValueError, match="not in the ICU"):
         _replay(toy_record(), Stranger())
+
+
+# --- A policy's own look-back (M6-3, ADR-0012) ----------------------------------------------------
+
+
+class AskCbcAt14(NonePolicy):
+    """Requests CBC at row 14 only, optionally with its own look-back for every panel."""
+
+    def __init__(self, lookback_rows: object = None) -> None:
+        super().__init__()
+        if lookback_rows is not None:
+            self.lookback_rows = lookback_rows
+
+    def decide(self, step: Step) -> dict[str, frozenset[str]]:
+        return {pid: frozenset({"CBC"}) for pid in step.scores.index} if step.t == 14 else {}
+
+
+def _cbc_drawn_at_10_and_14() -> pd.DataFrame:
+    hours = toy_record()
+    hours = hours[hours["patient_id"] == "A_1"].reset_index(drop=True)
+    hours[LABS] = np.nan
+    hours.loc[10, "WBC"] = 9.0  # the clinicians' draw at 10: dropped (not requested)
+    hours.loc[14, "WBC"] = 12.0  # the draw at 14: kept
+    return hours
+
+
+def test_a_look_back_of_one_never_reveals_a_dropped_draw() -> None:
+    result = _replay(_cbc_drawn_at_10_and_14(), AskCbcAt14(lookback_rows=1))
+    wbc = result.reveal_rows.set_index("hour")["WBC"]
+    assert wbc.loc[14] == 15  # kept at 14, visible from 15
+    assert wbc.drop(14).isna().all()  # row 10 is never revealed
+    assert result.requests[["hour", "panel", "status", "n_values"]].values.tolist() == [
+        [14, "CBC", "revealed", 1]
+    ]
+
+
+def test_without_its_own_look_back_the_panels_window_applies() -> None:
+    result = _replay(_cbc_drawn_at_10_and_14(), AskCbcAt14())  # CBC look-back 24
+    wbc = result.reveal_rows.set_index("hour")["WBC"]
+    assert wbc.loc[10] == wbc.loc[14] == 15
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, True, "1"])
+def test_a_bad_policy_look_back_is_refused(bad) -> None:
+    with pytest.raises(ValueError, match="lookback_rows"):
+        _replay(_cbc_drawn_at_10_and_14(), AskCbcAt14(lookback_rows=bad))

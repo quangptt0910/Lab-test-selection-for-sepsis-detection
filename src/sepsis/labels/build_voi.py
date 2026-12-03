@@ -5,8 +5,9 @@
 Every setup of the source run is built on its training side only. Each training-side patient is
 scored by the run's inner (out-of-fold) model that held it out, refit here and checked against the
 run's stored out-of-fold predictions, with the setup's frozen threshold (mix: per outer fold, so
-4 rows per patient). Features of the counterfactual views are built once per chunk of patients
-and shared by every model.
+4 rows per patient). With `decisions: draws` (ADR-0012) the decision rows are each panel's draws
+(`configs/voi_draws.yaml`). Features of the counterfactual views are built once per chunk of
+patients and shared by every model.
 
 Writes `<cache_dir>/voi/<key>/{A_to_B,B_to_A,mix}.parquet` and `meta.json` (via `<key>.partial`),
 and prints a summary per setup and panel. A dataset, not a scored experiment: no LOG row. An
@@ -49,9 +50,11 @@ from sepsis.eval.tables import KEYS
 from sepsis.features.builder import with_blocks
 from sepsis.labels.voi import (
     DECISION_KEYS,
+    DECISIONS,
     availability,
     counterfactual_features,
     decision_rows,
+    draw_rows,
     gains,
     load_voi_config,
     panel_targets,
@@ -179,22 +182,33 @@ def build_targets(
     feature_columns: Sequence[str],
     features_config: Mapping[str, Any],
     panels_config: Mapping[str, Any],
-    every: int,
     seed: int,
     horizons: Sequence[int],
+    every: int | None = None,
     soft_taus: Sequence[float] = (),
     base_masking_p: float = 0.0,
     masking_seed: int = 0,
+    decisions: str = "every_rows",
 ) -> dict[str, pd.DataFrame]:
     """The target table of every setup for the patients in `record` (cleaned, whole records).
 
-    `utility` holds `patient_id, hour, utility_diff` for the same rows. `seed` places the decision
-    rows; `base_masking_p` and `masking_seed` hide other panel draws (`counterfactual_features`).
+    `utility` holds `patient_id, hour, utility_diff` for the same rows. With `decisions`
+    every_rows, `every` and `seed` place the decision rows (the same rows for every panel);
+    `base_masking_p` and `masking_seed` hide other panel draws (`counterfactual_features`).
+    With `decisions` draws, each panel's decision rows are its own draws (`draw_rows`), every one
+    available, and *without* drops only that draw (ADR-0012).
     """
+    if decisions not in DECISIONS:
+        raise ValueError(f"decisions must be one of {sorted(DECISIONS)}, got {decisions!r}")
+    scope = DECISIONS[decisions]
     ids = sorted(set().union(*(s.ids for s in scorers)) & set(record["patient_id"]))
     record = record[record["patient_id"].isin(ids)]
-    decisions = decision_rows(record[KEYS], every, seed)
-    available = availability(record, panels_config, decisions)
+    if decisions == "draws":
+        available = draw_rows(record, panels_config).assign(available=1)
+    else:
+        if every is None:
+            raise ValueError("decisions every_rows needs `every`")
+        available = availability(record, panels_config, decision_rows(record[KEYS], every, seed))
     ud = utility.set_index(KEYS)["utility_diff"]
     parts: dict[str, list[pd.DataFrame]] = {s.setup: [] for s in scorers}
     for panel in PANEL_NAMES:
@@ -202,7 +216,7 @@ def build_targets(
         if mine.empty:  # nothing to reveal in this chunk: every row unavailable, no gain
             for scorer in scorers:
                 ours = available[available["patient_id"].isin(scorer.ids)]
-                if not ours.empty:
+                if (ours["panel"] == panel).any():  # draws: a panel never drawn has no rows
                     targets = panel_targets(
                         ours, _no_gains(horizons, soft_taus), panel, horizons, soft_taus
                     )
@@ -217,6 +231,7 @@ def build_targets(
             features_config=features_config,
             base_masking_p=base_masking_p,
             masking_seed=masking_seed,
+            scope=scope,
         )
         index = pd.MultiIndex.from_frame(rows.keys[["patient_id", "hour"]])
         values = ud.reindex(index).to_numpy(dtype=float)
@@ -351,6 +366,7 @@ def main(
             soft_taus=cfg.soft_taus,
             base_masking_p=cfg.base_masking_p,
             masking_seed=cfg.masking_seed,
+            decisions=cfg.decisions,
         )
         for setup, table in found.items():
             parts.setdefault(setup, []).append(table)

@@ -9,10 +9,12 @@ from sepsis.action.voi import PanelVoi, SignSplitVoi
 from sepsis.data.panels import PANEL_NAMES
 from sepsis.replay.voi_fit import (
     fit_voi_models,
+    lambda_for_drop_share,
     lambda_from_quantile,
     learnability,
     load_voi_policy_config,
     oof_voi,
+    train_drop_share,
     training_rows,
 )
 
@@ -322,3 +324,72 @@ def test_lambda_from_quantile_skips_nan_voi_and_refuses_when_nothing_is_left() -
     assert lambda_from_quantile(rows, holes, costs, 0.5) == pytest.approx(0.15)
     with pytest.raises(ValueError, match="no finite"):
         lambda_from_quantile(rows, np.full(len(rows), np.nan), costs, 0.5)
+
+
+# --- Lambda for a drop share (M6-3, ADR-0012): one quantile over the training draws --------------
+
+
+def _draws() -> tuple[pd.DataFrame, np.ndarray]:
+    """Five training draws (one row each); two share a decision row but count apart."""
+    rows = pd.DataFrame(
+        {
+            "patient_id": ["A_1", "A_1", "A_1", "A_2", "A_2"],
+            "t": [0, 0, 5, 3, 9],
+            "panel": ["LACTATE", "CBC", "CBC", "ABG", "CBC"],
+        }
+    )
+    return rows, np.array([0.4, -0.1, 0.3, np.nan, 0.05])
+
+
+def test_lambda_for_a_drop_share_is_the_quantile_of_voi_per_cost_over_every_draw() -> None:
+    rows, voi = _draws()
+    costs = {"LACTATE": 2.0, "CBC": 1.0, "ABG": 1.0}
+    # VoI / cost per draw: 0.2, -0.1, 0.3, NaN (skipped), 0.05 -> sorted [-0.1, 0.05, 0.2, 0.3].
+    # q 0.5 at position 1.5 -> 0.125; q 0.25 at 0.75 -> -0.1 + 0.75 * 0.15 = 0.0125.
+    assert lambda_for_drop_share(rows, voi, costs, 0.5) == pytest.approx(0.125)
+    assert lambda_for_drop_share(rows, voi, costs, 0.25) == pytest.approx(0.0125)
+
+
+def test_lambda_for_a_drop_share_is_never_clipped() -> None:
+    rows, _ = _draws()
+    costs = {"LACTATE": 1.0, "CBC": 1.0, "ABG": 1.0}
+    voi = np.array([-0.4, -0.3, -0.2, -0.1, -0.5])
+    # Sorted [-0.5, -0.4, -0.3, -0.2, -0.1]: the median -0.3 stays negative, so half are kept.
+    assert lambda_for_drop_share(rows, voi, costs, 0.5) == pytest.approx(-0.3)
+
+
+def test_lambda_for_a_drop_share_refuses_no_finite_voi_bad_q_and_misalignment() -> None:
+    rows, voi = _draws()
+    costs = {"LACTATE": 1.0, "CBC": 1.0, "ABG": 1.0}
+    with pytest.raises(ValueError, match="no finite"):
+        lambda_for_drop_share(rows, np.full(len(rows), np.nan), costs, 0.5)
+    with pytest.raises(ValueError, match="no finite"):
+        lambda_for_drop_share(rows.iloc[:0], np.empty(0), costs, 0.5)
+    for q in (0.0, 1.0, -0.1, True):
+        with pytest.raises(ValueError, match="share"):
+            lambda_for_drop_share(rows, voi, costs, q)
+    with pytest.raises(ValueError, match="aligned"):
+        lambda_for_drop_share(rows, voi[:-1], costs, 0.5)
+    with pytest.raises(ValueError, match="ABG"):
+        lambda_for_drop_share(rows, voi, {"LACTATE": 1.0, "CBC": 1.0}, 0.5)
+
+
+def test_the_training_drop_share_counts_ties_at_lambda_as_dropped() -> None:
+    # 4 CBC draws at VoI 0 and 4 TROPONIN at 0.1 .. 0.4 (cost 1): the 0.25-quantile sits at
+    # position 1.75 of the sorted values, so lambda = 0. Keep iff VoI > 0, strictly: the 4 tied
+    # CBC draws are all dropped, a training drop share of 0.5, not 0.25.
+    rows = pd.DataFrame(
+        {"patient_id": "A_1", "t": range(8), "panel": ["CBC"] * 4 + ["TROPONIN"] * 4}
+    )
+    voi = np.array([0.0] * 4 + [0.1, 0.2, 0.3, 0.4])
+    costs = {"CBC": 1.0, "TROPONIN": 1.0}
+    lam = lambda_for_drop_share(rows, voi, costs, 0.25)
+    assert lam == 0.0
+    assert train_drop_share(rows, voi, costs, lam) == 0.5
+    assert train_drop_share(rows, voi, costs, 0.25) == 0.75  # 0.1 and 0.2 drop too
+
+
+def test_the_training_drop_share_drops_a_nan_voi() -> None:
+    # The strict rule keeps iff VoI > lambda x cost; a NaN VoI never passes it.
+    rows = pd.DataFrame({"patient_id": "A_1", "t": [0, 1], "panel": ["CBC", "CBC"]})
+    assert train_drop_share(rows, np.array([np.nan, 1.0]), {"CBC": 1.0}, 0.0) == 0.5

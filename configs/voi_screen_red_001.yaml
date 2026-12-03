@@ -1,0 +1,24 @@
+# VoI screen of the reduction policy (M6-3, ADR-0012), arm 1: the two-part models of
+# configs/voi_policy.yaml on the hard gain_h12, trained on the draw targets (configs/voi_draws.yaml).
+# Each draw is a decision of its own panel, so the cross-panel argmax check is skipped.
+#
+#   uv run python -m sepsis.labels.build_voi configs/voi_draws.yaml            # targets, once
+#   uv run python -m sepsis.labels.build_voi_features configs/voi_draws.yaml   # inputs, once
+#   uv run python -m sepsis.replay.voi_screen configs/voi_screen_red_001.yaml
+#
+# Pre-registered pick (ADR-0012 §7): an arm with >= 1 learnable panel per setup in >= 2 setups
+# (`learnable_by_setup` in summary.json; in mix a panel counts only if `learnable` in a majority,
+# >= 3, of its 5 folds); if both arms, the higher `mean_autoc`; neither: stop.
+
+id: voi-screen-red-001
+source_run: b2-001
+targets_config: configs/voi_draws.yaml     # draw targets: the keep gain of each clinician draw
+policy_config: configs/voi_policy.yaml     # two_part on gain_h12
+true_value: gain_h12                       # what every arm is judged on
+toc_q: [0.01, 0.02, 0.05, 0.1, 0.2, 0.5]
+bootstrap:
+  reps: 200    # patient resamples, predictions held fixed (as grf's RATE)
+  seed: 0
+  ci: 0.95     # estimate -/+ z * SE
+note: "M6-3 reduction screen, arm 1: two_part on gain_h12, draw targets"
+provenance: project_assumption

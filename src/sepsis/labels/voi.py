@@ -11,6 +11,11 @@ With `base_masking_p` > 0 (ADR-0010 amendment, base masking) every panel draw is
 that probability, one mask per real patient by hour (seed `seed` + 1), so the base state looks like
 a replay's: P's window is then handled as above, its *with* reveal taking every recorded value.
 
+Draw targets (`decisions: draws`, ADR-0012): the decisions are the clinicians' draws instead
+(`draw_rows`: patient, row t, panel P with a value of P at t), and the two views are *drop* (only
+P's values at row t hidden) and *keep* (the record as recorded): the keep gain of one draw, every
+other value (later P draws included) as recorded. Base masking is refused there.
+
 Beside it (ADR-0010 amendment): its sign parts at the largest horizon (`gain_pos`, the sum of the
 positive hours, and `gain_neg`, of the negative ones), and soft gains, where each alarm is replaced
 by sigma((score - threshold) / tau): the expected alarm under logistic noise of scale tau on the
@@ -56,9 +61,14 @@ CONFIG_KEYS = {
     "costs",
     "provenance",
     "base_masking_p",
+    "decisions",
 }
-# Optional; absent means 0.0, so configs/voi.yaml builds the same targets as before.
-OPTIONAL_KEYS = {"base_masking_p"}
+# Optional; absent means 0.0 and every_rows, so configs/voi.yaml builds the same targets as before.
+# `decision_every_rows` is needed with every_rows only.
+OPTIONAL_KEYS = {"base_masking_p", "decisions", "decision_every_rows"}
+# Where the decision rows are: every `decision_every_rows` rows (ADR-0010 §5), or at every
+# clinician draw of each panel (ADR-0012), each with its own counterfactual scope.
+DECISIONS = {"every_rows": "window", "draws": "draw"}
 REFIT_CHECK_KEYS = ("atol", "max_share_off", "max_abs_diff")
 DECISION_KEYS = ["patient_id", "t"]
 TARGET_STATS = ["dscore_t1", "score_without_t1", "alarm_without_t1"]
@@ -73,7 +83,7 @@ class VoiConfig:
 
     source_run: str
     horizons: tuple[int, ...]
-    decision_every_rows: int
+    decision_every_rows: int | None  # None with `decisions: draws`
     seed: int
     chunk_patients: int
     soft_taus: tuple[float, ...]
@@ -81,6 +91,12 @@ class VoiConfig:
     costs: dict[str, float]
     provenance: str
     base_masking_p: float = 0.0  # each panel draw outside P's window hidden with this probability
+    decisions: str = "every_rows"  # or "draws": one decision per clinician draw (ADR-0012)
+
+    @property
+    def scope(self) -> str:
+        """What *without* hides: P's look-back `window` (every_rows) or only its `draw` at t."""
+        return DECISIONS[self.decisions]
 
     @property
     def max_horizon(self) -> int:
@@ -100,7 +116,10 @@ def _positive_int(value: Any, what: str) -> int:
 
 def load_voi_config(raw: Mapping[str, Any]) -> VoiConfig:
     """Check the VoI config: its keys (`base_masking_p` optional, in [0, 1)), a positive cost for
-    each of the 7 panels, and increasing positive horizons."""
+    each of the 7 panels, and increasing positive horizons.
+
+    `decisions` (optional, default `every_rows`) needs `decision_every_rows`; `draws` refuses it
+    and any base masking (the draw targets are as recorded, ADR-0012)."""
     if not isinstance(raw, Mapping) or not CONFIG_KEYS - OPTIONAL_KEYS <= set(raw) <= CONFIG_KEYS:
         raise ValueError(
             f"the VoI config needs the keys {sorted(CONFIG_KEYS - OPTIONAL_KEYS)}"
@@ -138,10 +157,22 @@ def load_voi_config(raw: Mapping[str, Any]) -> VoiConfig:
     base_p = raw.get("base_masking_p", 0.0)
     if isinstance(base_p, bool) or not isinstance(base_p, int | float) or not 0 <= base_p < 1:
         raise ValueError(f"base_masking_p must be a number in [0, 1), got {base_p!r}")
+    decisions = raw.get("decisions", "every_rows")
+    if not isinstance(decisions, str) or decisions not in DECISIONS:
+        raise ValueError(f"decisions must be one of {sorted(DECISIONS)}, got {decisions!r}")
+    every = None
+    if decisions == "every_rows":
+        if "decision_every_rows" not in raw:
+            raise ValueError("decisions every_rows needs decision_every_rows")
+        every = _positive_int(raw["decision_every_rows"], "decision_every_rows")
+    elif "decision_every_rows" in raw:
+        raise ValueError("decisions draws places the decision rows: no decision_every_rows")
+    elif base_p > 0:
+        raise ValueError("decisions draws are as recorded: base_masking_p must be 0")
     return VoiConfig(
         source_run=str(raw["source_run"]),
         horizons=horizons,
-        decision_every_rows=_positive_int(raw["decision_every_rows"], "decision_every_rows"),
+        decision_every_rows=every,
         seed=seed,
         chunk_patients=_positive_int(raw["chunk_patients"], "chunk_patients"),
         soft_taus=tuple(float(x) for x in taus),
@@ -149,6 +180,7 @@ def load_voi_config(raw: Mapping[str, Any]) -> VoiConfig:
         costs={name: float(costs[name]) for name in PANEL_NAMES},
         provenance=str(raw["provenance"]),
         base_masking_p=float(base_p),
+        decisions=str(decisions),
     )
 
 
@@ -171,6 +203,36 @@ def decision_rows(keys: pd.DataFrame, every: int, seed: int) -> pd.DataFrame:
     if not parts:
         return pd.DataFrame({"patient_id": pd.Series(dtype=object), "t": pd.Series(dtype=int)})
     return pd.concat(parts, ignore_index=True)[DECISION_KEYS]
+
+
+def draw_rows(record: pd.DataFrame, panels_config: Mapping[str, Any]) -> pd.DataFrame:
+    """`patient_id, t, panel`: the clinicians' draws, rows t where the record has a value of one
+    of the panel's labs (AS_RECORDED's definition, ADR-0009 amendment), with t <= n - 2 (t + 1
+    must exist). Sorted by patient, row and panel order (ADR-0012)."""
+    validate_panels(dict(panels_config))
+    record = _ordered(record)
+    n = record.groupby("patient_id", sort=False)["hour"].transform("size").to_numpy()
+    scored = record["hour"].to_numpy() <= n - 2
+    parts = []
+    for order, name in enumerate(PANEL_NAMES):
+        labs = present(panels_config["panels"][name]["labs"], record.columns)
+        if not labs:
+            continue
+        drawn = record[labs].notna().any(axis=1).to_numpy() & scored
+        parts.append(
+            pd.DataFrame(
+                {
+                    "patient_id": record.loc[drawn, "patient_id"].to_numpy(),
+                    "t": record.loc[drawn, "hour"].to_numpy(dtype=int),
+                    "panel": name,
+                    "_order": order,
+                }
+            )
+        )
+    if not parts:
+        return pd.DataFrame({c: pd.Series(dtype=object) for c in [*DECISION_KEYS, "panel"]})
+    out = pd.concat(parts, ignore_index=True).sort_values([*DECISION_KEYS, "_order"], kind="stable")
+    return out.drop(columns="_order").reset_index(drop=True)
 
 
 def _ordered(record: pd.DataFrame) -> pd.DataFrame:
@@ -247,17 +309,27 @@ def counterfactual_reveal_rows(
     with_request: bool,
     base_masking_p: float = 0.0,
     masking_seed: int = 0,
+    scope: str = "window",
 ) -> pd.DataFrame:
     """The reveal-row table of every copy: as recorded, except that the panel's values in
     (t - L, t] and after t are hidden, and with `with_request` the window's values are revealed
     at t + delay instead (ADR-0010 §3).
 
+    With `scope="draw"` (draw targets, ADR-0012) only the panel's values at row t are hidden (the
+    dropped draw), and with `with_request` they are revealed at t + delay (the kept draw), which
+    is the record as recorded. Earlier and later values of the panel stay as recorded.
+
     With `base_masking_p` > 0 each panel draw is first hidden with that probability, keyed by the
     real patient (`copies.source`) and hour, so every copy of a patient sees the same hidden draws
     (ADR-0010 amendment, base masking). The window's reveal under `with_request` still takes every
-    value the record has there, masked or not: a request reveals what the record holds.
+    value the record has there, masked or not: a request reveals what the record holds. The draw
+    scope is as recorded and refuses base masking.
     """
     validate_panels(dict(panels_config))
+    if scope not in DECISIONS.values():
+        raise ValueError(f"scope must be one of {sorted(DECISIONS.values())}, got {scope!r}")
+    if scope == "draw" and base_masking_p > 0:
+        raise ValueError("the draw scope is as recorded: base_masking_p must be 0")
     delay = int(panels_config["reveal_delay_rows"])
     recorded_rows = as_recorded_reveal_rows(copies.record, delay)
     reveal = recorded_rows
@@ -265,13 +337,17 @@ def counterfactual_reveal_rows(
         reveal = mask_panel_draws(
             recorded_rows, panels_config, base_masking_p, masking_seed, ids=copies.source
         )
-    lookback = panels_config["panels"][panel]["lookback_rows"]
     row, t = copies.record["hour"].to_numpy(), copies.t
-    window = (row > t - lookback) & (row <= t)
+    if scope == "draw":
+        window, hidden = row == t, row == t
+    else:
+        lookback = panels_config["panels"][panel]["lookback_rows"]
+        window = (row > t - lookback) & (row <= t)
+        hidden = window | (row > t)
     for lab in present(panels_config["panels"][panel]["labs"], reveal.columns):
         recorded = recorded_rows[lab].notna().to_numpy()
         values = reveal[lab].to_numpy(dtype=float).copy()
-        values[window | (row > t)] = np.nan
+        values[hidden] = np.nan
         if with_request:
             hit = window & recorded
             values[hit] = t[hit] + delay
@@ -298,9 +374,11 @@ def counterfactual_features(
     features_config: Mapping[str, Any],
     base_masking_p: float = 0.0,
     masking_seed: int = 0,
+    scope: str = "window",
 ) -> CounterfactualRows:
     """Build both views of `panel` for every decision row and their feature rows after t (other
-    draws hidden with `base_masking_p`, see `counterfactual_reveal_rows`)."""
+    draws hidden with `base_masking_p`; `scope` window or draw; see `counterfactual_reveal_rows`).
+    """
     copies = make_copies(record, decisions, horizon)
     after = copies.record["hour"].to_numpy() > copies.t
     keys = pd.DataFrame({"patient_id": copies.source[after], "t": copies.t[after]}).assign(
@@ -315,6 +393,7 @@ def counterfactual_features(
             with_request=with_request,
             base_masking_p=base_masking_p,
             masking_seed=masking_seed,
+            scope=scope,
         )
         validate_reveal_rows(copies.record, reveal, panels_config)  # ADR-0006 rules, every copy
         view = view_table(copies.record, reveal)

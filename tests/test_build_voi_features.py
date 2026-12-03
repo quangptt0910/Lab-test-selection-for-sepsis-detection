@@ -98,3 +98,30 @@ def test_the_rows_are_masked_like_the_targets(toy, monkeypatch) -> None:  # noqa
     monkeypatch.setattr(cli, "decision_feature_rows", spy)
     assert _run(toy, path) == 0
     assert seen == {(0.7, 5)}
+
+
+def test_draw_targets_get_one_feature_row_per_draw_in_the_draw_scope(toy, monkeypatch) -> None:  # noqa: F811
+    _setup(toy)
+    path = toy["root"] / "voi_draws.yaml"
+    body = {k: v for k, v in VOI.items() if k != "decision_every_rows"}
+    path.write_text(
+        yaml.safe_dump(body | {"source_run": "toy-src", "chunk_patients": 7, "decisions": "draws"})
+    )
+    assert _run(toy, path, targets_cli) == 0
+    real, seen = cli.decision_feature_rows, set()
+
+    def spy(*args, **kwargs):
+        seen.add(kwargs["scope"])
+        assert "panel" in args[1].columns  # each panel at its own draws
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "decision_feature_rows", spy)
+    assert _run(toy, path) == 0
+    assert seen == {"draw"}
+    source, dev = _dev(toy)
+    inputs = cli.load_voi_inputs(path, source, dev)
+    keys = ["patient_id", "t", "panel"]
+    wanted = pd.concat([t[keys] for t in inputs.targets.values()]).drop_duplicates()
+    found = inputs.features[keys]
+    assert len(found) == len(wanted)
+    assert (wanted.merge(found, on=keys, how="left", indicator=True)["_merge"] == "both").all()

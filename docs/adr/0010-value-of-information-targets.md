@@ -58,3 +58,5 @@ Every arm is still judged on the hard `gain_h12`, the value the scorer pays. A s
 - **p = 0.7** in `configs/voi_masked.yaml` (`project_assumption`, chosen once by hand from the burden of `r-voi-001`/`002`: about 3–5 of about 11.6 recorded draws revealed per patient-day. Those replays ran on the eval side, so p is not purely a training-side figure: it uses pooled order counts, no labels or utility, and was not optimised. Before `r-voi-003` feeds a keep decision, p is re-derived on the training side or swept). `configs/voi.yaml` has no `base_masking_p`, so its targets and the `r-voi-001`/`002` inputs are built as before.
 - **The risk model is unchanged:** b2-001's refit models and frozen thresholds score the masked views; b2 was trained with panel-draw masking 0.3, so masked views are in its training distribution.
 - `data/view.py` is listed in both VoI cache keys.
+
+Amended by ADR-0012: draw targets (`decisions: draws`), where the decision rows are each panel's draws and *without* hides only the draw at t.

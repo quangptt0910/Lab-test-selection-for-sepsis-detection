@@ -205,6 +205,34 @@ def test_the_masking_code_is_part_of_the_target_key() -> None:
     assert "data/view.py" in cli.KEY_SOURCES
 
 
+def test_draw_targets_have_one_available_row_per_training_side_draw(toy, capsys) -> None:  # noqa: F811
+    from sepsis.config import CLEANING_CONFIG, load_yaml
+    from sepsis.data.clean import clean
+    from sepsis.data.panels import PANELS_CONFIG
+    from sepsis.labels.voi import draw_rows
+
+    source = _source(toy)
+    capsys.readouterr()
+    config = toy["root"] / "voi_draws.yaml"
+    body = {k: v for k, v in VOI.items() if k != "decision_every_rows"}
+    config.write_text(
+        yaml.safe_dump(body | {"source_run": source, "chunk_patients": 7, "decisions": "draws"})
+    )
+    assert _run(toy, config) == 0
+    out_dir = _written(capsys)
+    table = pd.read_parquet(out_dir / "A_to_B.parquet")
+    assert list(table.columns) == COLUMNS
+    assert (table["available"] == 1).all() and table[VALUES].notna().all().all()
+    split = toy["split"].set_index("patient_id")
+    a_dev = split.index[(split["hospital"] == "A") & (split["split"] == "dev")]
+    hours = toy["hours"][toy["hours"]["patient_id"].isin(a_dev)]
+    expected = draw_rows(clean(hours, load_yaml(CLEANING_CONFIG)), load_yaml(PANELS_CONFIG))
+    keys = ["patient_id", "t", "panel"]
+    mine = table[keys].sort_values(keys).reset_index(drop=True)
+    pd.testing.assert_frame_equal(mine, expected.sort_values(keys).reset_index(drop=True))
+    assert (table["inner_fold"].to_numpy() == split.loc[table["patient_id"], "fold"]).all()
+
+
 def test_the_build_masks_with_the_configs_p_and_seed_plus_one(toy, monkeypatch) -> None:  # noqa: F811
     source = _source(toy)
     real, seen = cli.counterfactual_features, set()

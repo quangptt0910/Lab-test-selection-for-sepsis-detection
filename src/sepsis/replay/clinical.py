@@ -8,6 +8,9 @@
 - **Onset agreement**: per septic patient, did the clinicians order panel P in the onset window
   dt_early ... dt_late (the record has a value of P there, AS_RECORDED's definition) and did the
   policy request P there (any status)? Per panel and `ANY`, as shares of septic patients.
+- **Draws kept** (M6-3, ADR-0012): per panel, the share of the clinicians' draws (the record has a
+  value of P at row t) where the policy requested P at that same row (any status), over all draws
+  and over each patient's first draw of P.
 
 The windows are the official utility's (`configs/labels.yaml`); dt counts rows from t_sepsis.
 These read the record and the labels, like the scorer: evaluation only, never in `sepsis.action`
@@ -32,6 +35,7 @@ from sepsis.data.panels import PANELS_CONFIG
 from sepsis.data.splits import load_patient_hours, load_project_split
 from sepsis.labels.onset import t_sepsis
 from sepsis.labels.utility import LABELS_CONFIG, UtilityConstants
+from sepsis.replay.baselines import drawn_panels
 
 KEYS = ["patient_id", "hour"]
 ANY = "ANY"
@@ -144,6 +148,39 @@ def onset_agreement(
     return out
 
 
+def draw_kept_shares(
+    requests: pd.DataFrame | None, record: pd.DataFrame, panels_config: Mapping[str, Any]
+) -> dict[str, float | None]:
+    """Per panel P: `draw_kept_share_<P>`, the share of the clinicians' draws of P in `record`
+    (rows with a value of one of P's labs) that the policy requested at the same row (any
+    status), and `first_draw_kept_share_<P>`, the same over each patient's first draw of P.
+
+    `record`: the cleaned whole records of the replayed patients. None without draws of P, or
+    for a run without a request log (`requests` None)."""
+    asked = set()
+    if requests is not None:
+        asked = set(zip(requests["patient_id"], requests["hour"], requests["panel"], strict=True))
+    drawn = drawn_panels(record, panels_config)  # AS_RECORDED's draws, one definition
+    table = pd.DataFrame(
+        [(pid, hour, panel) for (pid, hour), panels in drawn.items() for panel in panels],
+        columns=[*KEYS, "panel"],
+    ).sort_values(KEYS, kind="stable")
+    out: dict[str, float | None] = {}
+    for panel in panels_config["panels"]:
+        rows = table[table["panel"] == panel]
+        firsts = rows.groupby("patient_id", sort=False).head(1)
+        for name, part in (("draw_kept_share", rows), ("first_draw_kept_share", firsts)):
+            if requests is None or part.empty:
+                out[f"{name}_{panel}"] = None
+                continue
+            kept = sum(
+                (pid, int(hour), panel) in asked
+                for pid, hour in zip(part["patient_id"], part["hour"], strict=True)
+            )
+            out[f"{name}_{panel}"] = _share(kept, len(part))
+    return out
+
+
 def clinical_metrics(
     predictions: pd.DataFrame,
     requests: pd.DataFrame | None,
@@ -151,14 +188,15 @@ def clinical_metrics(
     panels_config: Mapping[str, Any],
     c: UtilityConstants,
 ) -> dict[str, float | None]:
-    """Both metrics of one scored part (one setup, or one hospital of mix) under the flat
-    `scores.json` keys: `lead_*` and `onset_<PANEL>_<stat>`. `record`: the cleaned whole records
-    (at least of the patients in `predictions`)."""
+    """The metrics of one scored part (one setup, or one hospital of mix) under the flat
+    `scores.json` keys: `lead_*`, `onset_<PANEL>_<stat>` and the draw kept shares. `record`: the
+    cleaned whole records (at least of the patients in `predictions`)."""
     mine = record[record["patient_id"].isin(predictions["patient_id"])]
     lead = lead_time(predictions, mine, c)
     return {
         **{LEAD_KEYS[k]: v for k, v in lead.items()},
         **onset_agreement(requests, mine, panels_config, c),
+        **draw_kept_shares(requests, mine, panels_config),
     }
 
 

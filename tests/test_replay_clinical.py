@@ -7,7 +7,14 @@ import pandas as pd
 import pytest
 
 from sepsis.labels.utility import UtilityConstants
-from sepsis.replay.clinical import backfill, lead_time, main, onset_agreement
+from sepsis.replay.clinical import (
+    backfill,
+    clinical_metrics,
+    draw_kept_shares,
+    lead_time,
+    main,
+    onset_agreement,
+)
 
 C = UtilityConstants(
     dt_early=-12, dt_optimal=-6, dt_late=3, max_u_tp=1, min_u_fn=-2, u_fp=-0.05, u_tn=0
@@ -215,6 +222,47 @@ def test_without_septic_patients_every_share_is_none() -> None:
     assert all(value is None for value in out.values())
 
 
+# --- Draws kept (M6-3, ADR-0012): the share of the clinicians' draws a policy requested -----------
+
+KEPT = _requests(
+    [
+        ("A_s1", 8, "LACTATE"),  # a draw (Lactate at 8), A_s1's first LACTATE draw: kept
+        ("A_s1", 9, "LACTATE"),  # no draw at 9: not a kept draw
+        ("A_s1", 24, "CBC"),  # A_s1's second CBC draw (its first, WBC at 7, is dropped)
+        ("A_s2", 11, "CBC"),  # A_s2's only CBC draw: kept
+        ("A_n1", 10, "CBC"),  # A_n1 drew LACTATE at 10, not CBC: its draw is dropped
+    ]
+)
+
+
+def test_draw_kept_shares_on_a_hand_worked_example() -> None:
+    # Draws: LACTATE (A_s1, 8), (A_n1, 10); CBC (A_s1, 7), (A_s1, 24), (A_s2, 11); COAG none.
+    out = draw_kept_shares(KEPT, _record(), PANELS)
+    assert out["draw_kept_share_LACTATE"] == pytest.approx(1 / 2)
+    assert out["first_draw_kept_share_LACTATE"] == pytest.approx(1 / 2)
+    assert out["draw_kept_share_CBC"] == pytest.approx(2 / 3)
+    assert out["first_draw_kept_share_CBC"] == pytest.approx(1 / 2)  # (A_s1, 7) no, (A_s2, 11) yes
+    assert out["draw_kept_share_COAG"] is None and out["first_draw_kept_share_COAG"] is None
+    assert set(out) == {
+        f"{stat}_{p}"
+        for p in PANELS["panels"]
+        for stat in ("draw_kept_share", "first_draw_kept_share")
+    }
+
+
+def test_without_requests_no_draw_is_kept_and_without_a_log_none() -> None:
+    zero = draw_kept_shares(KEPT.iloc[0:0], _record(), PANELS)
+    assert zero["draw_kept_share_CBC"] == 0.0 and zero["first_draw_kept_share_LACTATE"] == 0.0
+    assert all(value is None for value in draw_kept_shares(None, _record(), PANELS).values())
+
+
+def test_the_clinical_metrics_carry_the_draw_kept_shares() -> None:
+    record = _record()
+    predictions = _predictions(record, {})
+    out = clinical_metrics(predictions, KEPT, record, PANELS, C)
+    assert out["draw_kept_share_CBC"] == pytest.approx(2 / 3)
+
+
 # --- Backfill CLI (reads finished run folders, writes nothing) ------------------------------------
 
 
@@ -271,6 +319,9 @@ def test_backfill_reads_a_run_folder_per_setup_and_hospital(tmp_path) -> None:
     assert out["mix_A"]["onset_LACTATE_recall"] == 1.0  # A_s1: Lactate at 9, requested at 23
     assert out["mix_B"]["lead_h_median"] == 8.0
     assert out["mix_B"]["onset_ANY_clinician_share"] == 0.0
+    # Draws kept: A_s1's Lactate at 9 is its only draw, never requested at 9.
+    assert out["mix_A"]["draw_kept_share_LACTATE"] == 0.0
+    assert out["B_to_A"]["draw_kept_share_LACTATE"] is None  # an experiment run has no requests
 
 
 def test_the_backfill_cli_prints_and_writes_nothing(tmp_path, capsys) -> None:
