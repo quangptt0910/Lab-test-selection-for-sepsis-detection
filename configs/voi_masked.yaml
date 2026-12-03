@@ -1,0 +1,44 @@
+# VoI targets on masked base states (base-state fix, r-voi-003; ADR-0010 amendment). A copy of
+# configs/voi.yaml with base_masking_p and two more soft taus; everything else is the same.
+#
+#   uv run python -m sepsis.labels.build_voi configs/voi_masked.yaml
+#   uv run python -m sepsis.labels.build_voi_features configs/voi_masked.yaml
+#
+# Targets are built on the training side of every setup of `source_run`, scored by its inner
+# (out-of-fold) models with each setup's frozen threshold. Every panel draw outside P's look-back
+# window is hidden with probability base_masking_p (one mask per real patient, by hour); P's window
+# is handled as in configs/voi.yaml.
+
+source_run: b2-001
+horizons: [1, 6, 12]       # rows after the decision row summed into gain_h<h>; the largest is built
+decision_every_rows: 12    # one decision row every 12 rows per patient, from a seeded offset
+seed: 0                    # the decision-row offsets (per patient: rng([seed, crc32(patient_id)]));
+                           # the base mask uses seed + 1
+chunk_patients: 2000       # patients per feature-building chunk (memory only; no effect on targets)
+soft_taus: [0.003, 0.01, 0.03, 0.1, 0.3]  # soft gains: alarms as sigmoid((score - threshold) / tau);
+                                # tau is a score-noise scale (score std ~0.07, thresholds ~0.01);
+                                # 0.1 and 0.3 added for information; project_assumption
+base_masking_p: 0.7  # share of panel draws hidden in the base state; project_assumption: the VoI
+                     # replays revealed ~3-5 of ~11.6 recorded draws per patient-day (r-voi-001/002).
+                     # Those are pooled order counts from dev-eval replays (no labels or utility),
+                     # chosen once by hand; derive p on the training side before any keep decision.
+
+# How far a refit inner model may differ from the source run's stored out-of-fold scores
+# (ADR-0010 §6). Float-level split ties across machines and library versions move a few rows by a
+# constant; any alarm change, more rows or a larger difference still stops the build.
+refit_check:
+  atol: 1.0e-9         # rows differing by more than this are "off"
+  max_share_off: 0.001 # at most 0.1% of a model's rows may be off
+  max_abs_diff: 0.01   # and none by more than this
+
+# Relative cost of one request of each panel. M6-3 sweeps one scale over these, so only the
+# ratios matter. Not in panels.yaml: that file is in every feature-cache key (ADR-0010 §8).
+costs:
+  LACTATE: 1
+  ABG: 1
+  CHEM: 1
+  CBC: 1
+  LFT: 1
+  COAG: 1
+  TROPONIN: 1
+provenance: project_assumption  # equal costs; price-based ratios need a cited fee schedule

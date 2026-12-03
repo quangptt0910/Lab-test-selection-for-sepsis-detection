@@ -10,6 +10,8 @@ horizons: [1, 6, 12]       # rows after the decision row summed into gain_h<h>; 
 decision_every_rows: 12    # one decision row every 12 rows per patient, from a seeded offset
 seed: 0                    # the decision-row offsets (per patient: rng([seed, crc32(patient_id)]))
 chunk_patients: 2000       # patients per feature-building chunk (memory only; no effect on targets)
+soft_taus: [0.003, 0.01, 0.03]  # soft gains: alarms as sigmoid((score - threshold) / tau); tau is a
+                                # score-noise scale (score std ~0.07, thresholds ~0.01); project_assumption
 
 # How far a refit inner model may differ from the source run's stored out-of-fold scores
 # (ADR-0010 §6). Float-level split ties across machines and library versions move a few rows by a

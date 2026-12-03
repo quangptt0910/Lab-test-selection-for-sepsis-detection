@@ -74,6 +74,11 @@ Paths are in `configs/data.yaml`, split settings in `configs/protocol.yaml`, cle
    ```bash
    python -m sepsis.labels.build_voi configs/voi.yaml
    ```
+8. Build the VoI model inputs and replay the VoI policy (M6-2). The first command builds, for every decision row of step 7 and every panel, the feature row of that panel's "without" view at the decision row (cached next to the targets; no LOG row). The second fits one availability model and one gain model per panel on each setup's training side (mix: per outer fold), replays the VoI policy at the lambda in `configs/replay_voi.yaml`, scores it and appends one LOG row (ADR-0011). Settings of the models and the policy are in `configs/voi_policy.yaml`.
+   ```bash
+   python -m sepsis.labels.build_voi_features configs/voi.yaml
+   python -m sepsis.replay.run_policies configs/replay_voi.yaml
+   ```
 
 ## Test and lint
 Run these after every change:

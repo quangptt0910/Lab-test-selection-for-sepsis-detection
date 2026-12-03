@@ -49,19 +49,26 @@ from sepsis.eval.tables import KEYS
 from sepsis.features.builder import with_blocks
 from sepsis.labels.voi import (
     DECISION_KEYS,
-    TARGET_STATS,
     availability,
     counterfactual_features,
     decision_rows,
     gains,
     load_voi_config,
     panel_targets,
+    target_columns,
 )
 from sepsis.risk.base import RiskModel
 
 # Code that shapes the targets beyond the feature tables (whose key already covers data/,
-# features/ and labels/).
-KEY_SOURCES = ("eval/refit.py", "eval/runner.py", "eval/experiment_config.py", "risk")
+# features/ and labels/; listed again where the targets depend on them directly).
+KEY_SOURCES = (
+    "eval/refit.py",
+    "eval/runner.py",
+    "eval/experiment_config.py",
+    "risk",
+    "labels/voi.py",
+    "data/view.py",  # the base mask (mask_panel_draws, panel_draws)
+)
 # The source run's outputs the targets depend on: its frozen thresholds and the out-of-fold
 # scores the refits are checked against.
 RUN_OUTPUTS = ("thresholds.json", "predictions.parquet")
@@ -149,8 +156,8 @@ def voi_key(
     return "voi-" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
 
 
-def _no_gains(horizons: Sequence[int]) -> pd.DataFrame:
-    columns = [*DECISION_KEYS, *(f"gain_h{h}" for h in horizons), *TARGET_STATS]
+def _no_gains(horizons: Sequence[int], soft_taus: Sequence[float]) -> pd.DataFrame:
+    columns = [*DECISION_KEYS, *target_columns(horizons, soft_taus)]
     return pd.DataFrame(
         {c: pd.Series(dtype=object if c == "patient_id" else float) for c in columns}
     )
@@ -175,10 +182,14 @@ def build_targets(
     every: int,
     seed: int,
     horizons: Sequence[int],
+    soft_taus: Sequence[float] = (),
+    base_masking_p: float = 0.0,
+    masking_seed: int = 0,
 ) -> dict[str, pd.DataFrame]:
     """The target table of every setup for the patients in `record` (cleaned, whole records).
 
-    `utility` holds `patient_id, hour, utility_diff` for the same rows.
+    `utility` holds `patient_id, hour, utility_diff` for the same rows. `seed` places the decision
+    rows; `base_masking_p` and `masking_seed` hide other panel draws (`counterfactual_features`).
     """
     ids = sorted(set().union(*(s.ids for s in scorers)) & set(record["patient_id"]))
     record = record[record["patient_id"].isin(ids)]
@@ -192,7 +203,9 @@ def build_targets(
             for scorer in scorers:
                 ours = available[available["patient_id"].isin(scorer.ids)]
                 if not ours.empty:
-                    targets = panel_targets(ours, _no_gains(horizons), panel, horizons)
+                    targets = panel_targets(
+                        ours, _no_gains(horizons, soft_taus), panel, horizons, soft_taus
+                    )
                     parts[scorer.setup].append(_tag(targets, scorer))
             continue
         rows = counterfactual_features(
@@ -202,6 +215,8 @@ def build_targets(
             horizon=max(horizons),
             panels_config=panels_config,
             features_config=features_config,
+            base_masking_p=base_masking_p,
+            masking_seed=masking_seed,
         )
         index = pd.MultiIndex.from_frame(rows.keys[["patient_id", "hour"]])
         values = ud.reindex(index).to_numpy(dtype=float)
@@ -219,8 +234,10 @@ def build_targets(
                 values[held_out],
                 threshold=scorer.threshold,
                 horizons=horizons,
+                soft_taus=soft_taus,
             )
-            parts[scorer.setup].append(_tag(panel_targets(ours, found, panel, horizons), scorer))
+            targets = panel_targets(ours, found, panel, horizons, soft_taus)
+            parts[scorer.setup].append(_tag(targets, scorer))
     out = {}
     for setup, frames in parts.items():
         if not frames:  # no decision row of this setup's patients in this chunk
@@ -331,6 +348,9 @@ def main(
             every=cfg.decision_every_rows,
             seed=cfg.seed,
             horizons=cfg.horizons,
+            soft_taus=cfg.soft_taus,
+            base_masking_p=cfg.base_masking_p,
+            masking_seed=cfg.masking_seed,
         )
         for setup, table in found.items():
             parts.setdefault(setup, []).append(table)

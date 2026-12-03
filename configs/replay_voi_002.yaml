@@ -1,0 +1,12 @@
+# M6-2: replay of VoI screen arm 006 (sign split on soft0.03_h12) on b2-001 at lambda 0.
+#   uv run python -m sepsis.labels.build_voi configs/voi.yaml            # targets (M6-1), once
+#   uv run python -m sepsis.labels.build_voi_features configs/voi.yaml   # model inputs, once
+#   uv run python -m sepsis.replay.run_policies configs/replay_voi.yaml
+source_run: b2-001          # experiments/runs/<source_run>/ must exist
+policies:                   # policy name -> new run id (never reused)
+  VOI: r-voi-002
+voi:
+  targets_config: configs/voi.yaml          # the VoI targets and panel costs (ADR-0010)
+  policy_config: configs/voi_policy_006.yaml   # the VoI models and the policy (ADR-0011)
+  lambda: 0.0               # the price of one order in utility points; 0 = untuned (M6-3 sweeps it)
+note: "replay of VoI screen arm 006 (sign split on soft0.03_h12) at lambda 0; compare with r-voi-001, not a keep decision"
