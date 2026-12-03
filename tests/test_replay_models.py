@@ -129,3 +129,24 @@ def test_replay_setup_builds_one_policy_per_fold_model_from_a_factory(run) -> No
     direct = replay_setup(run_dir, "B_to_A", AllPolicy(), dev=dev, models=models)
     assert seen == list(models)  # one fresh policy per fold model, given that model
     pd.testing.assert_frame_equal(by_factory.predictions, direct.predictions)
+
+
+def test_replay_scores_carry_the_lead_time_and_onset_agreement(run) -> None:
+    run_dir, dev = run
+    result = replay_setup(run_dir, "A_to_B", AllPolicy(), dev=dev)
+    scores = score_replay(result, "A_to_B", dev)["A_to_B"]
+    # Values are checked by hand in test_replay_clinical.py; here only that every key arrives.
+    assert {
+        "lead_detected_share",
+        "lead_h_median",
+        "lead_h_p25",
+        "lead_h_p75",
+        "lead_early_alarm_share",
+        "lead_false_alarms_per_patient_day",
+    } <= set(scores)
+    # ALL requests every panel every hour, so it orders whatever the clinicians ordered near
+    # onset: policy share 1 for every panel, recall 1 wherever the clinicians ordered.
+    for panel in [*dev.settings.panels["panels"], "ANY"]:
+        assert scores[f"onset_{panel}_policy_share"] == 1.0
+        assert scores[f"onset_{panel}_recall"] in (1.0, None)
+    assert scores["onset_ANY_recall"] == 1.0

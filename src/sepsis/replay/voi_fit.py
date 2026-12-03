@@ -215,19 +215,46 @@ def oof_voi(
     return predicted
 
 
+def lambda_from_quantile(
+    rows: pd.DataFrame, voi: np.ndarray, costs: Mapping[str, float], q: float
+) -> float:
+    """λ for one fit: the q-quantile, over the fit's training decision rows (`patient_id, t`), of
+    the best VoI per cost, max over panels of VoI_P / cost_P (ADR-0011 amendment).
+
+    `voi` is aligned with `rows` (`oof_voi`). A panel missing at a decision row is skipped there.
+    Only training rows go in, so λ is frozen on the training side."""
+    if isinstance(q, bool) or not isinstance(q, int | float) or not 0 < q < 1:
+        raise ValueError(f"the lambda quantile must be in (0, 1), got {q!r}")
+    voi = np.asarray(voi, dtype=float)
+    if voi.shape != (len(rows),):
+        raise ValueError(f"voi must be aligned with the rows: {voi.shape} vs {len(rows)} rows")
+    unpriced = sorted(set(rows["panel"]) - set(costs))
+    if unpriced:
+        raise ValueError(f"no cost for the panels {unpriced}")
+    per_cost = voi / rows["panel"].map(costs).to_numpy(dtype=float)
+    keys = [rows["patient_id"].to_numpy(), rows["t"].to_numpy()]
+    best = pd.Series(per_cost).groupby(keys).max().dropna()  # NaN VoI is skipped like a gap
+    if best.empty:
+        raise ValueError("no finite VoI at any decision row; λ cannot be set")
+    return float(np.quantile(best.to_numpy(dtype=float), q))
+
+
 def learnability(
     rows: pd.DataFrame,
     folds: pd.Series,
     feature_columns: Sequence[str],
     cfg: VoiPolicyConfig,
+    *,
+    voi: np.ndarray | None = None,
 ) -> pd.DataFrame:
     """Per panel, out of fold (`oof_voi`): is the mean true value of the top `top_share` of rows
     by predicted VoI above the panel's mean? That is TOC(top_share) > 0 (`sepsis.eval.rate`).
 
     The true value is the target where available and 0 where not (a request there is worth 0).
+    `voi`: the `oof_voi` of `rows` if already computed (it is not recomputed then).
     Reported, never a gate (ADR-0011)."""
     out = []
-    every = oof_voi(rows, folds, feature_columns, cfg)
+    every = oof_voi(rows, folds, feature_columns, cfg) if voi is None else np.asarray(voi)
     for panel in PANEL_NAMES:
         mask = (rows["panel"] == panel).to_numpy()
         if not mask.any():

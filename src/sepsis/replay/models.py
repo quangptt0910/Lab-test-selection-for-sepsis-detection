@@ -17,11 +17,13 @@ from pathlib import Path
 import pandas as pd
 
 from sepsis.action.policy import Policy
+from sepsis.data.clean import clean
 from sepsis.eval import run_experiment
 from sepsis.eval.refit import check_against_run, load_run, refit_plan
 from sepsis.eval.runner import plan_setup
 from sepsis.eval.scorer import score, score_by_hospital
 from sepsis.features.builder import with_blocks
+from sepsis.replay.clinical import clinical_metrics
 from sepsis.replay.engine import ReplayResult, labs_per_patient_day, replay, request_shares
 from sepsis.risk.base import RiskModel
 
@@ -145,23 +147,32 @@ def by_hospital(result: ReplayResult, split: pd.DataFrame) -> dict[str, ReplayRe
     return out
 
 
-def _metrics(scores: object, part: ReplayResult) -> dict[str, float | None]:
+def _metrics(
+    scores: object, part: ReplayResult, record: pd.DataFrame, dev: run_experiment.DevData
+) -> dict[str, float | None]:
+    """Official scores, test burden, and the clinical metrics (lead time, onset agreement)."""
     return {
         **asdict(scores),  # type: ignore[call-overload]
         "labs_per_patient_day": labs_per_patient_day(part.requests, part.predictions),
         **request_shares(part.requests),
+        **clinical_metrics(
+            part.predictions, part.requests, record, dev.settings.panels, dev.settings.labels
+        ),
     }
 
 
 def score_replay(
     result: ReplayResult, setup: str, dev: run_experiment.DevData
 ) -> dict[str, dict[str, float | None]]:
-    """Official scores and test burden of one setup's replay, under the runner's `scores.json`
-    keys: `A_to_B` / `B_to_A`, or `mix_A` and `mix_B` (scored apart, ADR-0004)."""
+    """Official scores, test burden and clinical metrics of one setup's replay, under the runner's
+    `scores.json` keys: `A_to_B` / `B_to_A`, or `mix_A` and `mix_B` (scored apart, ADR-0004).
+
+    The clinical metrics read the cleaned record and labels, like the scorer (evaluation only)."""
     patients = set(result.predictions["patient_id"])
     labels = dev.labels[dev.labels["patient_id"].isin(patients)]
+    record = clean(dev.hours[dev.hours["patient_id"].isin(patients)], dev.settings.cleaning)
     if setup != "mix":
-        return {setup: _metrics(score(labels, result.predictions), result)}
+        return {setup: _metrics(score(labels, result.predictions), result, record, dev)}
     scores = score_by_hospital(labels, result.predictions)
     parts = by_hospital(result, dev.split)
-    return {f"mix_{h}": _metrics(scores[h], parts[h]) for h in sorted(scores)}
+    return {f"mix_{h}": _metrics(scores[h], parts[h], record, dev) for h in sorted(scores)}

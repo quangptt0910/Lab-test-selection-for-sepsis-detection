@@ -9,6 +9,7 @@ from sepsis.action.voi import PanelVoi, SignSplitVoi
 from sepsis.data.panels import PANEL_NAMES
 from sepsis.replay.voi_fit import (
     fit_voi_models,
+    lambda_from_quantile,
     learnability,
     load_voi_policy_config,
     oof_voi,
@@ -252,3 +253,72 @@ def test_learnability_judges_a_soft_target_on_the_hard_gain() -> None:
     assert cfg.true_column == "gain_h12"
     judged = learnability(soft.assign(gain_h12=0.0), folds, ["f"], cfg).iloc[0]
     assert judged["mean"] == 0.0 and judged["top_mean"] == 0.0
+
+
+# --- Lambda from a training-side quantile (ADR-0011 amendment, M6-3) ------------------------------
+
+
+def _decision_rows() -> tuple[pd.DataFrame, np.ndarray]:
+    """Three decision rows; A_2 at t 0 has no CBC row."""
+    rows = pd.DataFrame(
+        {
+            "patient_id": ["A_1", "A_1", "A_1", "A_1", "A_2"],
+            "t": [0, 0, 12, 12, 0],
+            "panel": ["LACTATE", "CBC", "LACTATE", "CBC", "LACTATE"],
+        }
+    )
+    return rows, np.array([0.2, 0.3, 0.5, 0.2, 0.1])
+
+
+def test_lambda_is_the_quantile_of_the_best_voi_per_cost_over_decision_rows() -> None:
+    rows, voi = _decision_rows()
+    costs = {"LACTATE": 1.0, "CBC": 2.0}
+    # Per decision row, max over panels of VoI / cost: (A_1, 0) max(0.2, 0.15) = 0.2,
+    # (A_1, 12) max(0.5, 0.1) = 0.5, (A_2, 0) 0.1 (its CBC is missing, so skipped).
+    # Sorted [0.1, 0.2, 0.5]: median 0.2; q 0.75 at position 1.5 -> 0.35.
+    assert lambda_from_quantile(rows, voi, costs, 0.5) == pytest.approx(0.2)
+    assert lambda_from_quantile(rows, voi, costs, 0.75) == pytest.approx(0.35)
+
+
+def test_lambda_from_quantile_needs_q_in_the_open_unit_interval_and_aligned_voi() -> None:
+    rows, voi = _decision_rows()
+    costs = {"LACTATE": 1.0, "CBC": 1.0}
+    for q in (0.0, 1.0, -0.1, 1.5):
+        with pytest.raises(ValueError, match="quantile"):
+            lambda_from_quantile(rows, voi, costs, q)
+    with pytest.raises(ValueError, match="aligned"):
+        lambda_from_quantile(rows, voi[:-1], costs, 0.5)
+
+
+def test_learnability_can_reuse_a_precomputed_oof_voi() -> None:
+    rows, folds = _learnable()
+    cfg = load_voi_policy_config(RAW)
+    predicted = oof_voi(rows, folds, ["f"], cfg)
+    pd.testing.assert_frame_equal(
+        learnability(rows, folds, ["f"], cfg, voi=predicted),
+        learnability(rows, folds, ["f"], cfg),
+    )
+    # The given VoI is the ranking: reversed, the top share is the other end.
+    flipped = learnability(rows, folds, ["f"], cfg, voi=-predicted).iloc[0]
+    true = rows["gain_h12"].to_numpy()
+    top = np.argsort(predicted, kind="stable")[: int(round(0.1 * len(rows)))]
+    assert flipped["top_mean"] == pytest.approx(true[top].mean())
+
+
+def test_lambda_from_quantile_ignores_the_row_index_and_needs_every_cost() -> None:
+    rows, voi = _decision_rows()
+    shuffled = rows.set_axis([40, 3, 17, 8, 1])
+    assert lambda_from_quantile(shuffled, voi, {"LACTATE": 1.0, "CBC": 2.0}, 0.5) == 0.2
+    with pytest.raises(ValueError, match="CBC"):
+        lambda_from_quantile(rows, voi, {"LACTATE": 1.0}, 0.5)
+
+
+def test_lambda_from_quantile_skips_nan_voi_and_refuses_when_nothing_is_left() -> None:
+    rows, voi = _decision_rows()
+    costs = {"LACTATE": 1.0, "CBC": 2.0}
+    # (A_1, 12) LACTATE NaN -> that row's best is CBC 0.2 / 2 = 0.1; (A_2, 0) all NaN -> dropped.
+    # Left: (A_1, 0) 0.2 and (A_1, 12) 0.1; median 0.15.
+    holes = np.array([0.2, 0.3, np.nan, 0.2, np.nan])
+    assert lambda_from_quantile(rows, holes, costs, 0.5) == pytest.approx(0.15)
+    with pytest.raises(ValueError, match="no finite"):
+        lambda_from_quantile(rows, np.full(len(rows), np.nan), costs, 0.5)

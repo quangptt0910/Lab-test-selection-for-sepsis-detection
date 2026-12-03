@@ -1,0 +1,15 @@
+# M6-3 lambda sweep: VoI screen arm 006 (sign split on soft0.03_h12) on b2-001, lambda from the q = 0.9
+# training-side quantile. Otherwise like configs/replay_voi_002.yaml (r-voi-002, lambda 0).
+#   uv run python -m sepsis.labels.build_voi configs/voi.yaml            # targets (M6-1), once
+#   uv run python -m sepsis.labels.build_voi_features configs/voi.yaml   # model inputs, once
+#   uv run python -m sepsis.replay.run_policies configs/replay_voi_006.yaml
+source_run: b2-001          # experiments/runs/<source_run>/ must exist
+policies:                   # policy name -> new run id (never reused)
+  VOI: r-voi-006
+voi:
+  targets_config: configs/voi.yaml          # the VoI targets and panel costs (ADR-0010), unmasked
+  policy_config: configs/voi_policy_006.yaml   # the VoI models and the policy (ADR-0011)
+  # lambda per fit = this quantile, over the fit's training decision rows, of the best
+  # out-of-fold VoI per cost (ADR-0011 amendment). provenance: project_assumption (sweep grid).
+  lambda_quantile: 0.9
+note: "M6-3 lambda sweep, arm 006 on configs/voi.yaml, lambda = training-side q 0.9 quantile of max VoI/cost; not a keep decision"

@@ -13,8 +13,10 @@ anything fails, the CLI exits non-zero, the folders stay `.partial` and no LOG r
 Otherwise the folders are renamed and one LOG row per policy is appended (ADR-0008, ADR-0009).
 
 The VoI policy (M6-2, ADR-0011) needs a `voi` block: the VoI target config, the VoI policy config
-and lambda. Its models are fitted per setup and mix fold on that fit's training side only (the
-cached targets and feature rows); the learnability check of every fit goes to `voi_check.json`.
+and either `lambda` or `lambda_quantile` (M6-3: λ per fit = that quantile, over the fit's training
+decision rows, of the best out-of-fold VoI per cost). Its models are fitted per setup and mix fold
+on that fit's training side only (the cached targets and feature rows); the learnability check and
+λ of every fit go to `voi_check.json`.
 """
 
 from __future__ import annotations
@@ -59,8 +61,10 @@ from sepsis.replay.reveal import REVEALED
 from sepsis.replay.voi_fit import (
     VoiPolicyConfig,
     fit_voi_models,
+    lambda_from_quantile,
     learnability,
     load_voi_policy_config,
+    oof_voi,
     training_rows,
 )
 
@@ -72,7 +76,8 @@ POLICIES: dict[str, Callable[[Mapping[str, Any]], Policy]] = {
 }
 CONFIG_KEYS = {"source_run", "policies", "note"}
 VOI = "VOI"  # fitted per setup and fold, so not a POLICIES factory
-VOI_KEYS = {"targets_config", "policy_config", "lambda"}
+VOI_KEYS = {"targets_config", "policy_config"}  # plus exactly one of LAMBDA_KEYS
+LAMBDA_KEYS = ("lambda", "lambda_quantile")
 SCORE_KEYS = ("A_to_B", "B_to_A", "mix_A", "mix_B")  # the LOG's four results, in order
 ATOL = 1e-9
 
@@ -95,11 +100,22 @@ def check_replay_config(cfg: Any, path: Path) -> dict[str, Any]:
         )
     if voi:
         block = cfg["voi"]
-        if not isinstance(block, dict) or set(block) != VOI_KEYS:
-            raise ValueError(f"{path}: voi needs exactly the keys {sorted(VOI_KEYS)}")
-        lam = block["lambda"]
-        if isinstance(lam, bool) or not isinstance(lam, int | float) or lam < 0:
-            raise ValueError(f"{path}: voi.lambda must be a number >= 0, got {lam!r}")
+        if not isinstance(block, dict) or not VOI_KEYS <= set(block):
+            raise ValueError(f"{path}: voi needs the keys {sorted(VOI_KEYS)}")
+        priced = [k for k in LAMBDA_KEYS if k in block]
+        if set(block) - VOI_KEYS - set(LAMBDA_KEYS) or len(priced) != 1:
+            raise ValueError(
+                f"{path}: voi needs {sorted(VOI_KEYS)} and exactly one of lambda and "
+                f"lambda_quantile, got {sorted(block)}"
+            )
+        if "lambda" in block:
+            lam = block["lambda"]
+            if isinstance(lam, bool) or not isinstance(lam, int | float) or lam < 0:
+                raise ValueError(f"{path}: voi.lambda must be a number >= 0, got {lam!r}")
+        else:
+            q = block["lambda_quantile"]
+            if isinstance(q, bool) or not isinstance(q, int | float) or not 0 < q < 1:
+                raise ValueError(f"{path}: voi.lambda_quantile must be in (0, 1), got {q!r}")
     policies = cfg["policies"]
     if not isinstance(policies, dict) or not policies:
         raise ValueError(f"{path}: `policies` maps policy names to new run ids")
@@ -214,13 +230,21 @@ def voi_policy_factory(
     cfg: VoiPolicyConfig,
     *,
     costs: Mapping[str, float],
-    lam: float,
+    lam: float | None = None,
+    lambda_quantile: float | None = None,
     panels: Mapping[str, Any],
     folds: pd.Series,
     checks: list[dict[str, Any]],
 ) -> Callable[[ReplayModel], VoiPolicy]:
     """For each fold model of a setup: fit the VoI models on that fit's training rows (never its
-    scored patients), record the learnability check, and return a fresh VoI policy."""
+    scored patients), record the learnability check and λ, and return a fresh VoI policy.
+
+    Exactly one of `lam` (fixed) and `lambda_quantile` q: then λ of each fit is the q-quantile of
+    the best out-of-fold VoI per cost over that fit's training decision rows (ADR-0011
+    amendment), so it is frozen on the training side. The out-of-fold VoI is computed once and
+    used for both the learnability check and λ."""
+    if (lam is None) == (lambda_quantile is None):
+        raise ValueError("give exactly one of lam and lambda_quantile")
 
     def build(item: ReplayModel) -> VoiPolicy:
         rows = training_rows(
@@ -234,13 +258,29 @@ def voi_policy_factory(
             f"{rows['patient_id'].nunique()} patients ...",
             flush=True,
         )
-        report = learnability(rows, folds, inputs.feature_columns, cfg)
+        voi = oof_voi(rows, folds, inputs.feature_columns, cfg)
+        report = learnability(rows, folds, inputs.feature_columns, cfg, voi=voi)
+        raw = (
+            float(lam)
+            if lambda_quantile is None
+            else lambda_from_quantile(rows, voi, costs, lambda_quantile)
+        )
+        price = max(raw, 0.0)  # a negative price would pay for orders (sign-split VoI can be < 0)
+        print(f"[replay] {item.setup} outer {item.outer_fold}: lambda {price:.6g}", flush=True)
         for row in report.to_dict("records"):
-            checks.append({"setup": item.setup, "outer_fold": item.outer_fold, **row})
+            checks.append(
+                {
+                    "setup": item.setup,
+                    "outer_fold": item.outer_fold,
+                    "lambda": price,
+                    "lambda_raw": raw,
+                    **row,
+                }
+            )
         return VoiPolicy(
             fit_voi_models(rows, inputs.feature_columns, cfg),
             costs=costs,
-            lam=lam,
+            lam=price,
             cooldown_rows=cfg.cooldown_rows,
             panels_config=panels,
             feature_columns=inputs.feature_columns,
@@ -312,7 +352,8 @@ def main(
                     voi_inputs,
                     voi_cfg,
                     costs=costs,
-                    lam=float(cfg["voi"]["lambda"]),
+                    lam=cfg["voi"].get("lambda"),
+                    lambda_quantile=cfg["voi"].get("lambda_quantile"),
                     panels=panels,
                     folds=dev.split.set_index("patient_id")["fold"],
                     checks=voi_checks,
