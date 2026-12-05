@@ -17,11 +17,23 @@ and either `lambda` or `lambda_quantile` (M6-3: λ per fit = that quantile, over
 decision rows, of the best out-of-fold VoI per cost). Its models are fitted per setup and mix fold
 on that fit's training side only (the cached targets and feature rows); the learnability check and
 λ of every fit go to `voi_check.json`.
+
+The reduction policies (M6-3, ADR-0012) keep or drop the clinicians' draws: KEEP_ALL, RANDOM_DROP
+and REDUCE. RANDOM_DROP and REDUCE need a `reduce` block: the draw-target config
+(`decisions: draws`), the VoI policy config, the `drop_share` q and a `seed` (the models' seed and
+the random drops'). The block is always checked whole, but its two configs are read only when
+REDUCE is replayed: RANDOM_DROP uses only `drop_share` and `seed`. REDUCE fits per setup and mix
+fold like VOI, with λ per fit the q-quantile of the out-of-fold VoI per cost over the fit's
+training draws (unclipped), recorded in `voi_check.json` with the share of training draws the
+strict rule drops at λ. KEEP_ALL is part of the hard check: it must predict exactly like the
+source run and every one of its requests must reveal something. And for all three, every revealed
+value must be a requested draw at its own row (`draw_reveal_check`): a dropped draw stays hidden.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import shutil
 import sys
@@ -57,14 +69,17 @@ from sepsis.labels.voi import load_voi_config
 from sepsis.replay.baselines import AsRecordedPolicy
 from sepsis.replay.engine import ReplayResult
 from sepsis.replay.models import ReplayModel, replay_models, replay_setup, score_replay
+from sepsis.replay.reduce import KeepAllPolicy, RandomDropPolicy, ReducePolicy
 from sepsis.replay.reveal import REVEALED
 from sepsis.replay.voi_fit import (
     VoiPolicyConfig,
     fit_voi_models,
+    lambda_for_drop_share,
     lambda_from_quantile,
     learnability,
     load_voi_policy_config,
     oof_voi,
+    train_drop_share,
     training_rows,
 )
 
@@ -73,11 +88,17 @@ POLICIES: dict[str, Callable[[Mapping[str, Any]], Policy]] = {
     "NONE": lambda panels: NonePolicy(),
     "ALL": lambda panels: AllPolicy(),
     "AS_RECORDED": lambda panels: AsRecordedPolicy(panels),
+    "KEEP_ALL": lambda panels: KeepAllPolicy(panels),
 }
 CONFIG_KEYS = {"source_run", "policies", "note"}
 VOI = "VOI"  # fitted per setup and fold, so not a POLICIES factory
 VOI_KEYS = {"targets_config", "policy_config"}  # plus exactly one of LAMBDA_KEYS
 LAMBDA_KEYS = ("lambda", "lambda_quantile")
+REDUCE, RANDOM_DROP = "REDUCE", "RANDOM_DROP"  # need the `reduce` block (ADR-0012)
+REDUCE_KEYS = {"targets_config", "policy_config", "drop_share", "seed"}
+# Policies that reveal with a look-back of 1 row (`lookback_rows`, ADR-0012): every reveal must be
+# a requested draw at its own row (`draw_reveal_check`).
+ONE_ROW = ("KEEP_ALL", RANDOM_DROP, REDUCE)
 SCORE_KEYS = ("A_to_B", "B_to_A", "mix_A", "mix_B")  # the LOG's four results, in order
 ATOL = 1e-9
 
@@ -91,13 +112,18 @@ def load_replay_config(path: Path) -> dict[str, Any]:
 def check_replay_config(cfg: Any, path: Path) -> dict[str, Any]:
     if not isinstance(cfg, dict):
         raise ValueError(f"{path}: the replay config must be a mapping")
-    voi = VOI in (cfg.get("policies") or {})
-    wanted = CONFIG_KEYS | ({"voi"} if voi else set())
+    names = set(cfg.get("policies") or {})
+    voi = VOI in names
+    reduce = bool({REDUCE, RANDOM_DROP} & names)
+    wanted = CONFIG_KEYS | ({"voi"} if voi else set()) | ({"reduce"} if reduce else set())
     if set(cfg) != wanted:
         raise ValueError(
             f"{path}: the replay config needs exactly the keys {sorted(wanted)} "
-            "(the voi block only with the VOI policy)"
+            "(the voi block only with the VOI policy, the reduce block only with REDUCE or "
+            "RANDOM_DROP)"
         )
+    if reduce:
+        _check_reduce_block(cfg["reduce"], path)
     if voi:
         block = cfg["voi"]
         if not isinstance(block, dict) or not VOI_KEYS <= set(block):
@@ -126,6 +152,23 @@ def check_replay_config(cfg: Any, path: Path) -> dict[str, Any]:
     return cfg
 
 
+def _check_reduce_block(block: Any, path: Path) -> None:
+    if not isinstance(block, dict) or set(block) != REDUCE_KEYS:
+        raise ValueError(f"{path}: reduce needs exactly the keys {sorted(REDUCE_KEYS)}")
+    q, seed = block["drop_share"], block["seed"]
+    if isinstance(q, bool) or not isinstance(q, int | float) or not 0 < q < 1:
+        raise ValueError(f"{path}: reduce.drop_share must be in (0, 1), got {q!r}")
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError(f"{path}: reduce.seed must be a non-negative integer, got {seed!r}")
+
+
+def reduce_models_config(block: Mapping[str, Any]) -> VoiPolicyConfig:
+    """The VoI models of the reduction policy: the `reduce` block's policy config, with the
+    block's `seed` as the models' seed (the seed repeats of ADR-0012)."""
+    cfg = load_voi_policy_config(load_yaml(Path(block["policy_config"])))
+    return dataclasses.replace(cfg, seed=int(block["seed"]))
+
+
 def _same_predictions(mine: pd.DataFrame, reference: pd.DataFrame) -> str | None:
     """None if both tables have the same rows, scores (within ATOL) and alarms; else why not."""
     a = mine.sort_values(KEYS).reset_index(drop=True)
@@ -150,11 +193,14 @@ def m5_check(
     """
     failures = []
     source_scores = json.loads((source_dir / "scores.json").read_text(encoding="utf-8"))
+
+    def scored(setup: str) -> pd.DataFrame:
+        stored = pd.read_parquet(source_dir / setup / "predictions.parquet")
+        return stored[stored["kind"] == "scored"]
+
     if "ALL" in results:
         for setup, result in results["ALL"].items():
-            stored = pd.read_parquet(source_dir / setup / "predictions.parquet")
-            stored = stored[stored["kind"] == "scored"]
-            why = _same_predictions(result.predictions, stored)
+            why = _same_predictions(result.predictions, scored(setup))
             if why:
                 failures.append(f"ALL {setup}: {why} than the source run's scored predictions")
         for key, value in scores["ALL"].items():
@@ -174,6 +220,61 @@ def m5_check(
             if wasted:
                 failures.append(
                     f"AS_RECORDED {setup}: {wasted} requests revealed nothing (expected 0)"
+                )
+    if "KEEP_ALL" in results:  # ADR-0012: keeping every draw is the clinicians' view exactly
+        for setup, result in results["KEEP_ALL"].items():
+            why = _same_predictions(result.predictions, scored(setup))
+            if why:
+                failures.append(f"KEEP_ALL {setup}: {why} than the source run's scored predictions")
+            wasted = int((result.requests["status"] != REVEALED).sum())
+            if wasted:
+                failures.append(
+                    f"KEEP_ALL {setup}: {wasted} requests revealed nothing (expected 0)"
+                )
+    return failures
+
+
+def one_row_violations(result: ReplayResult, panels_config: Mapping[str, Any]) -> int:
+    """Revealed lab values of a one-row-look-back replay that are not a requested draw at its own
+    row: a value of panel P recorded at row r must be revealed at r + delay, and P must have been
+    requested at r. So a dropped draw is never revealed, not even by a later request."""
+    delay = int(panels_config["reveal_delay_rows"])
+    reveal = result.reveal_rows
+    asked = set(
+        zip(
+            result.requests["patient_id"],
+            result.requests["hour"].astype(int),
+            result.requests["panel"],
+            strict=True,
+        )
+    )
+    bad = 0
+    for panel, spec in panels_config["panels"].items():
+        for lab in (lab for lab in spec["labs"] if lab in reveal.columns):
+            shown = reveal[lab].notna().to_numpy()
+            rows = reveal.loc[shown, ["patient_id", "hour", lab]]
+            off = rows[lab].to_numpy(dtype=float) != rows["hour"].to_numpy() + delay
+            unasked = [
+                (pid, int(hour), panel) not in asked
+                for pid, hour in zip(rows["patient_id"], rows["hour"], strict=True)
+            ]
+            bad += int((off | np.array(unasked, dtype=bool)).sum())
+    return bad
+
+
+def draw_reveal_check(
+    results: Mapping[str, Mapping[str, ReplayResult]], panels_config: Mapping[str, Any]
+) -> list[str]:
+    """The hard check of the one-row-look-back policies (ADR-0012); an empty list means it passed:
+    every value they revealed is a draw they requested, revealed at its row + delay."""
+    failures = []
+    for name in ONE_ROW:
+        for setup, result in results.get(name, {}).items():
+            bad = one_row_violations(result, panels_config)
+            if bad:
+                failures.append(
+                    f"{name} {setup}: {bad} revealed values are not a requested draw at its own "
+                    "row (a dropped draw was revealed)"
                 )
     return failures
 
@@ -289,6 +390,65 @@ def voi_policy_factory(
     return build
 
 
+def reduce_policy_factory(
+    inputs: VoiInputs,
+    cfg: VoiPolicyConfig,
+    *,
+    costs: Mapping[str, float],
+    drop_share: float,
+    panels: Mapping[str, Any],
+    folds: pd.Series,
+    checks: list[dict[str, Any]],
+) -> Callable[[ReplayModel], ReducePolicy]:
+    """For each fold model of a setup: fit the VoI models on that fit's training draws (never its
+    scored patients), set λ to the `drop_share` quantile of their out-of-fold VoI per cost
+    (`lambda_for_drop_share`, unclipped), record the learnability check, λ and the share of
+    training draws the strict rule drops at λ (`train_drop_share`; above q with ties), and return
+    a fresh reduction policy (ADR-0012). The out-of-fold VoI is computed once and used for all."""
+
+    def build(item: ReplayModel) -> ReducePolicy:
+        rows = training_rows(
+            inputs.targets[item.setup],
+            inputs.features,
+            outer_fold=item.outer_fold,
+            scored=item.scored_ids,
+        )
+        print(
+            f"[replay] {item.setup} outer {item.outer_fold}: fitting reduction models on "
+            f"{rows['patient_id'].nunique()} patients ...",
+            flush=True,
+        )
+        voi = oof_voi(rows, folds, inputs.feature_columns, cfg)
+        report = learnability(rows, folds, inputs.feature_columns, cfg, voi=voi)
+        lam = lambda_for_drop_share(rows, voi, costs, drop_share)
+        dropped = train_drop_share(rows, voi, costs, lam)  # ties at λ drop too (strict keep)
+        print(
+            f"[replay] {item.setup} outer {item.outer_fold}: lambda {lam:.6g}, "
+            f"training drop share {dropped:.3f} (q {drop_share})",
+            flush=True,
+        )
+        for row in report.to_dict("records"):
+            checks.append(
+                {
+                    "setup": item.setup,
+                    "outer_fold": item.outer_fold,
+                    "drop_share": drop_share,
+                    "lambda": lam,  # never clipped (ADR-0012)
+                    "train_drop_share": dropped,
+                    **row,
+                }
+            )
+        return ReducePolicy(
+            fit_voi_models(rows, inputs.feature_columns, cfg),
+            lam=lam,
+            costs=costs,
+            feature_columns=inputs.feature_columns,
+            panels_config=panels,
+        )
+
+    return build
+
+
 def main(
     argv: list[str] | None = None, *, root: Path = Path("."), git_check: GitCheck = git_state
 ) -> int:
@@ -302,7 +462,7 @@ def main(
 
     # 1. Refuse runs that must not start, before any computation.
     cfg = load_replay_config(args.config)
-    known = sorted({*POLICIES, VOI})
+    known = sorted({*POLICIES, VOI, REDUCE, RANDOM_DROP})
     unknown = sorted(set(cfg["policies"]) - set(known))
     if unknown:
         raise RunRefusedError(f"unknown policies {unknown}; known: {known}")
@@ -310,6 +470,15 @@ def main(
     if VOI in cfg["policies"]:
         voi_cfg = load_voi_policy_config(load_yaml(Path(cfg["voi"]["policy_config"])))
         costs = load_voi_config(load_yaml(Path(cfg["voi"]["targets_config"]))).costs
+    reduce_cfg = None
+    if REDUCE in cfg["policies"]:  # RANDOM_DROP alone needs only drop_share and seed
+        draws = load_voi_config(load_yaml(Path(cfg["reduce"]["targets_config"])))
+        if draws.decisions != "draws":
+            raise RunRefusedError(
+                f"{cfg['reduce']['targets_config']}: the reduction policies need draw targets "
+                "(decisions: draws)"
+            )
+        reduce_cfg = reduce_models_config(cfg["reduce"])
     if "AS_RECORDED" in cfg["policies"] and "ALL" not in cfg["policies"]:
         raise RunRefusedError("the M5 check compares AS_RECORDED with ALL; run both")
     log_path = root / LOG_PATH
@@ -334,10 +503,13 @@ def main(
     source_cfg, _ = load_run(source_dir)
     dev = run_experiment.load_dev_tables(source_cfg)
     panels = dev.settings.panels
-    voi_inputs = None
+    voi_inputs = reduce_inputs = None
     voi_checks: list[dict[str, Any]] = []
+    reduce_checks: list[dict[str, Any]] = []
     if voi_cfg is not None:
         voi_inputs = load_voi_inputs(Path(cfg["voi"]["targets_config"]), source_dir, dev)
+    if REDUCE in cfg["policies"]:
+        reduce_inputs = load_voi_inputs(Path(cfg["reduce"]["targets_config"]), source_dir, dev)
     results: dict[str, dict[str, ReplayResult]] = {name: {} for name in ids}
     seconds: dict[str, float] = dict.fromkeys(ids, 0.0)
     for setup in source_cfg["split"]["setups"]:
@@ -358,6 +530,20 @@ def main(
                     folds=dev.split.set_index("patient_id")["fold"],
                     checks=voi_checks,
                 )
+            elif name == REDUCE:
+                assert reduce_cfg is not None and reduce_inputs is not None
+                policy = reduce_policy_factory(
+                    reduce_inputs,
+                    reduce_cfg,
+                    costs=draws.costs,
+                    drop_share=float(cfg["reduce"]["drop_share"]),
+                    panels=panels,
+                    folds=dev.split.set_index("patient_id")["fold"],
+                    checks=reduce_checks,
+                )
+            elif name == RANDOM_DROP:
+                block = cfg["reduce"]
+                policy = RandomDropPolicy(float(block["drop_share"]), int(block["seed"]), panels)
             else:
                 policy = POLICIES[name](panels)
             results[name][setup] = replay_setup(source_dir, setup, policy, dev=dev, models=models)
@@ -390,6 +576,8 @@ def main(
         _write_json(partial / "scores.json", scores[name])
         if name == VOI:
             _write_json(partial / "voi_check.json", voi_checks)
+        if name == REDUCE:
+            _write_json(partial / "voi_check.json", reduce_checks)
         _write_json(
             partial / "meta.json",
             {
@@ -404,16 +592,19 @@ def main(
                 "versions": run_experiment._versions(),
                 "replay_seconds": round(seconds[name], 1),
                 **({"voi": dict(cfg["voi"])} if name == VOI else {}),
+                **({"reduce": dict(cfg["reduce"])} if name in (REDUCE, RANDOM_DROP) else {}),
                 "wall_seconds": round(time.perf_counter() - started, 1),
             },
         )
         partials[name] = partial
     print(json.dumps(scores, indent=1))
-    if voi_checks:
-        print(pd.DataFrame(voi_checks).to_string(index=False))
+    for checks in (voi_checks, reduce_checks):
+        if checks:
+            print(pd.DataFrame(checks).to_string(index=False))
 
-    # 4. The hard M5 check: on failure, no LOG row and the folders stay .partial.
-    failures = m5_check(results, scores, source_dir)
+    # 4. The hard M5 check and the draw-reveal check (ADR-0012): on failure, no LOG row and the
+    #    folders stay .partial.
+    failures = m5_check(results, scores, source_dir) + draw_reveal_check(results, panels)
     if failures:
         for failure in failures:
             print(f"M5 check failed: {failure}", file=sys.stderr)

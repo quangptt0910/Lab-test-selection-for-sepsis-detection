@@ -45,7 +45,7 @@ Building one patient's view and features hour by hour (`view_at` + `features_at`
 ## Amendment (M5-2): baseline policies, burden figures and the M5 check
 Code in `sepsis.action.baselines` (NONE, ALL), `sepsis.replay.baselines` (AS_RECORDED) and the CLI `sepsis.replay.run_policies`.
 
-1. **The record exception: `bind`.** AS_RECORDED requests panel P at row t iff the record has a value of one of P's labs at row t, so it must read the record. It is the only policy that does, by design.
+1. **The record exception: `bind`.** AS_RECORDED requests panel P at row t iff the record has a value of one of P's labs at row t, so it must read the record. It is the only baseline that does, by design; the reduction policies of ADR-0012 read the draws the same way.
    - It sets `needs_record = True`. Before the first hour, `replay()` calls `policy.bind(draws)` once, and only for such policies.
    - `draws` holds `patient_id, hour` and the lab columns of the cleaned record, under the per-replay codes. It never holds `SepsisLabel`, the hospital, the vitals or the real ids.
    - AS_RECORDED lives in `sepsis.replay`, outside `sepsis.action`, so the import guard still holds. A test checks that no class in `sepsis.action` sets `needs_record`.
@@ -59,3 +59,5 @@ Code in `sepsis.action.baselines` (NONE, ALL), `sepsis.replay.baselines` (AS_REC
 
    The source run must be in the LOG, not only on disk. If any of these fails, the CLI exits non-zero, writes no LOG row and leaves the run folders as `<id>.partial`.
 5. **Consequence: AS_RECORDED equals ALL.** With `reveal_delay_rows: 1`, AS_RECORDED reveals each value at its recorded row + 1. That is the as-recorded view, which is exactly what ALL reveals. So AS_RECORDED has ALL's predictions and utility at a far lower burden, and every request it makes reveals something (no `unavailable` or `nothing_new`). Its labs per patient-day is the clinicians' burden that a learned policy (M6) has to beat at equal utility. A difference between AS_RECORDED and ALL is a bug.
+
+Amended by ADR-0012: the reduction policies (KEEP_ALL, RANDOM_DROP, REDUCE) also read the draws through `bind`, and a policy may set its own `lookback_rows`.

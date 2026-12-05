@@ -27,6 +27,7 @@ from sepsis.labels.voi import (
     counterfactual_features,
     counterfactual_reveal_rows,
     decision_rows,
+    draw_rows,
     gains,
     load_voi_config,
     make_copies,
@@ -589,3 +590,178 @@ def test_the_masked_voi_config_masks_70_percent_with_five_soft_taus() -> None:
 
 def test_the_config_reads_the_soft_taus() -> None:
     assert load_voi_config({**VOI, "soft_taus": [0.003, 0.01]}).soft_taus == (0.003, 0.01)
+
+
+# --- Draw targets (M6-3, ADR-0012): one decision per clinician draw -------------------------------
+
+DRAWS = load_yaml("configs/voi_draws.yaml")
+
+
+def test_decisions_default_to_every_rows_and_voi_yaml_does_not_name_them() -> None:
+    # The configs/voi.yaml config is unchanged: the optional key is absent there (its cache key
+    # still moves with the code, which it hashes).
+    assert "decisions" not in VOI
+    cfg = load_voi_config(VOI)
+    assert cfg.decisions == "every_rows" and cfg.scope == "window"
+    assert cfg.decision_every_rows == 12
+
+
+def test_the_draw_config_is_voi_yaml_with_draw_decisions() -> None:
+    cfg = load_voi_config(DRAWS)
+    assert cfg.decisions == "draws" and cfg.scope == "draw"
+    assert cfg.decision_every_rows is None
+    assert "decision_every_rows" not in DRAWS
+    same = {k: v for k, v in VOI.items() if k != "decision_every_rows"}
+    assert {k: v for k, v in DRAWS.items() if k != "decisions"} == same
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"decisions": "draws"},  # decision_every_rows still set: draws place the decisions
+        {"decisions": "hourly"},
+        {"decisions": None},
+    ],
+)
+def test_a_bad_decisions_setting_is_refused(change: dict) -> None:
+    with pytest.raises(ValueError, match="decision"):
+        load_voi_config({**VOI, **change})
+
+
+def test_every_rows_needs_its_spacing() -> None:
+    with pytest.raises(ValueError, match="decision_every_rows"):
+        load_voi_config({k: v for k, v in VOI.items() if k != "decision_every_rows"})
+
+
+def _blank(pid: str, n: int) -> pd.DataFrame:
+    """A record of `n` rows with every lab column empty."""
+    record = pd.DataFrame({"patient_id": pid, "hour": range(n)})
+    for lab in LABS:
+        record[lab] = np.nan
+    return record
+
+
+def test_draw_rows_are_the_rows_with_a_value_of_the_panel_before_the_last_row() -> None:
+    a, b = _blank("A_1", 6), _blank("B_2", 4)
+    a.loc[1, "Lactate"] = 2.0
+    a.loc[2, ["WBC", "Platelets", "pH"]] = [9.0, 200.0, 7.3]  # one CBC draw and one ABG draw
+    a.loc[5, "Lactate"] = 1.0  # row n - 1: no row t + 1 to score, so no decision
+    b.loc[2, "BUN"] = 20.0  # row n - 2 of B_2: still a decision
+    b.loc[3, "WBC"] = 5.0  # row n - 1 of B_2
+    found = draw_rows(pd.concat([b, a], ignore_index=True), PANELS)
+    assert list(found.columns) == ["patient_id", "t", "panel"]
+    assert list(found.itertuples(index=False, name=None)) == [
+        ("A_1", 1, "LACTATE"),
+        ("A_1", 2, "ABG"),
+        ("A_1", 2, "CBC"),
+        ("B_2", 2, "CHEM"),
+    ]
+
+
+def test_draw_rows_are_where_as_recorded_requests() -> None:
+    # AS_RECORDED's definition (ADR-0009 amendment), on the toy records, minus each last row.
+    from test_replay_engine import _replay
+
+    from sepsis.replay.baselines import AsRecordedPolicy
+
+    hours = toy_record()
+    asked = _replay(hours, AsRecordedPolicy(PANELS)).requests
+    last = hours.groupby("patient_id")["hour"].max()
+    asked = asked[asked["hour"] < asked["patient_id"].map(last)]
+    expected = set(zip(asked["patient_id"], asked["hour"], asked["panel"], strict=True))
+    found = draw_rows(clean(hours, CLEANING), PANELS)
+    assert set(found.itertuples(index=False, name=None)) == expected
+
+
+def _draw_reveal(record: pd.DataFrame, t: int, with_request: bool, panel: str = "LACTATE"):
+    copies = make_copies(record, pd.DataFrame({"patient_id": ["A_1"], "t": [t]}), horizon=12)
+    reveal = counterfactual_reveal_rows(
+        copies, PANELS, panel, with_request=with_request, scope="draw"
+    )
+    validate_reveal_rows(copies.record, reveal, PANELS)
+    return copies, reveal.set_index("hour")
+
+
+def test_dropping_a_draw_hides_only_its_row_and_keeps_later_draws() -> None:
+    record = _hand_patient(lactate={3: 2.0, 4: 3.0, 10: 4.0})
+    _, drop = _draw_reveal(record, t=4, with_request=False)
+    assert drop.loc[3, "Lactate"] == 4  # an earlier draw in the window: as recorded
+    assert np.isnan(drop.loc[4, "Lactate"])  # the dropped draw
+    assert drop.loc[10, "Lactate"] == 11  # a later draw: as recorded (ADR-0012)
+
+
+def test_keeping_a_draw_is_the_record_as_recorded() -> None:
+    record = _hand_patient(lactate={3: 2.0, 4: 3.0, 10: 4.0})
+    copies, keep = _draw_reveal(record, t=4, with_request=True)
+    assert keep.loc[4, "Lactate"] == 5  # kept at t = 4, visible from 5
+    recorded = as_recorded_reveal_rows(copies.record, PANELS["reveal_delay_rows"])
+    pd.testing.assert_frame_equal(keep.reset_index()[list(recorded.columns)], recorded)
+
+
+def test_dropping_a_draw_leaves_the_other_panels_as_recorded() -> None:
+    record = _hand_patient(lactate={3: 2.0})
+    copies, drop = _draw_reveal(record, t=3, with_request=False)
+    recorded = as_recorded_reveal_rows(copies.record, 1).set_index("hour")
+    others = [lab for lab in present(LABS, record.columns) if lab != "Lactate"]
+    pd.testing.assert_frame_equal(drop[others], recorded[others])
+
+
+def _draw_targets(record: pd.DataFrame) -> pd.DataFrame:
+    from sepsis.labels.build_voi import Scorer, build_targets
+
+    scorer = Scorer("A_to_B", None, 0, LactateModel(), THRESHOLD, frozenset({"A_1"}))
+    tables = build_targets(
+        record,
+        utility_targets(record[[*KEYS, "SepsisLabel"]], CONSTANTS),
+        [scorer],
+        feature_columns=["Lactate"],
+        features_config=FEATURES,
+        panels_config=PANELS,
+        decisions="draws",
+        seed=0,
+        horizons=HORIZONS,
+    )
+    return tables["A_to_B"]
+
+
+def test_the_keep_gain_of_a_draw_on_a_hand_built_patient() -> None:
+    # Never septic, so U1 - U0 = -0.05 on every row. Lactate 2.0 drawn at row 3 and 0.5 at row 6;
+    # the stub alarms while the Lactate shown is above 1.5.
+    # Draw at 3: drop shows no Lactate until 0.5 at 7 (the later draw, as recorded): no alarm.
+    #   Keep shows 2.0 at rows 4 .. 6, then 0.5: alarms at 4, 5, 6 -> gain -0.05 per row.
+    # Draw at 6: drop keeps showing 2.0 (row 3) at rows 7 .. 18: alarm. Keep shows 0.5 from 7:
+    #   no alarm -> +0.05 per row over the 12 rows 7 .. 18.
+    record = _hand_patient(n=24, septic_from=None, lactate={3: 2.0, 6: 0.5})
+    table = _draw_targets(record)
+    lactate = table[table["panel"] == "LACTATE"].set_index("t")
+    assert lactate.index.to_list() == [3, 6]
+    assert (lactate["available"] == 1).all()
+    assert lactate.loc[3, ["gain_h1", "gain_h6", "gain_h12"]].to_list() == pytest.approx(
+        [-0.05, -0.15, -0.15]
+    )
+    assert lactate.loc[6, ["gain_h1", "gain_h6", "gain_h12"]].to_list() == pytest.approx(
+        [0.05, 0.30, 0.60]
+    )
+    assert lactate.loc[6, "dscore_t1"] == pytest.approx(1.5)  # 2.0 without, 0.5 with
+
+
+def test_draw_targets_have_one_row_per_draw_and_no_window_gain() -> None:
+    record = _hand_patient(n=24, septic_from=None, lactate={3: 2.0, 6: 0.5})
+    table = _draw_targets(record)
+    keys = list(table[["patient_id", "t", "panel"]].itertuples(index=False, name=None))
+    assert sorted(keys) == sorted(draw_rows(record, PANELS).itertuples(index=False, name=None))
+    assert (table["available"] == 1).all() and table["gain_h12"].notna().all()
+    others = table[table["panel"] != "LACTATE"]  # the stub reads Lactate only
+    assert (others[["gain_h1", "gain_h6", "gain_h12"]] == 0).all().all()
+
+
+def test_an_unknown_scope_is_refused() -> None:
+    copies = make_copies(_hand_patient(), pd.DataFrame({"patient_id": ["A_1"], "t": [3]}), 12)
+    with pytest.raises(ValueError, match="scope"):
+        counterfactual_reveal_rows(copies, PANELS, "LACTATE", with_request=False, scope="row")
+
+
+def test_draw_decisions_refuse_base_masking() -> None:
+    with pytest.raises(ValueError, match="base_masking_p"):
+        load_voi_config({**DRAWS, "base_masking_p": 0.7})
+    assert load_voi_config({**DRAWS, "base_masking_p": 0}).base_masking_p == 0.0

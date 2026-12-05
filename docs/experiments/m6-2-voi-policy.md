@@ -236,5 +236,5 @@ Every replay's `scores.json` now carries (`sepsis.replay.clinical`, commit `0cdf
 ## 9. Next (owner's choice)
 1. **Reduction framing** (`docs/research/lab-ordering-methods.md`, recommendation 1): start from the clinicians' recorded orders and learn which to drop, sweeping λ down from AS_RECORDED. It removes unavailable requests and is where replay evaluation is unbiased.
 2. **Model-based dense VoI** (recommendation 2): forecast each panel's value, push samples through the frozen risk model, and train on the expected alarm-flip gain.
-3. **Run `r-voi-003`** (base masking) to close §8.1, or drop it.
+3. **Run `r-voi-003`** (base masking) to close §8.1, or drop it. *Outcome: dropped at the close of M6. Its screen gave no ranking signal (§8.1), its p = 0.7 came from eval-side burden, and M6-3 moved to the reduction framing. `configs/replay_voi_003.yaml` stays as a record; the id `r-voi-003` was never used.*
 4. **Seed repeats** of `r-voi-002` and AS_RECORDED in B→A, if the B→A win is to be claimed.

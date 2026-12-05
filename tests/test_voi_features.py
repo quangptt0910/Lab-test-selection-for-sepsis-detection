@@ -159,3 +159,44 @@ def test_no_decision_rows_gives_an_empty_table() -> None:
     )
     assert rows.empty
     assert list(rows.columns[:3]) == ["patient_id", "t", "panel"]
+
+
+# --- Draw decisions (M6-3, ADR-0012): each panel only at its own draws ----------------------------
+
+
+def _draw_decisions() -> pd.DataFrame:
+    return pd.DataFrame(
+        {"patient_id": "A_1", "t": [5, 13, 13, 20], "panel": ["CBC", "LACTATE", "CBC", "CHEM"]}
+    )
+
+
+def test_draw_decisions_give_each_panel_a_row_at_its_own_draws_only() -> None:
+    decisions = _draw_decisions()
+    rows = decision_feature_rows(
+        _record(), decisions, panels_config=PANELS, features_config=FEATURES, scope="draw"
+    )
+    keys = ["patient_id", "t", "panel"]
+    assert list(rows.columns[:3]) == keys
+    expected = decisions.sort_values(keys).reset_index(drop=True)
+    pd.testing.assert_frame_equal(rows[keys], expected)
+
+
+def test_a_draw_row_at_t_is_the_as_recorded_row() -> None:
+    # Dropping the draw at t hides only row t's values, which the view at t cannot show yet
+    # (they would reveal at t + 1), so the input at t is the as-recorded feature row.
+    record = _record()
+    rows = decision_feature_rows(
+        record, _draw_decisions(), panels_config=PANELS, features_config=FEATURES, scope="draw"
+    )
+    delay = PANELS["reveal_delay_rows"]
+    for t, panel in [(5, "CBC"), (13, "LACTATE"), (13, "CBC"), (20, "CHEM")]:
+        upto = record[record["hour"] <= t].reset_index(drop=True)
+        built = build_features(
+            view_table(upto, as_recorded_reveal_rows(upto, delay)), FEATURES, panels_config=PANELS
+        )
+        expected = built[built["hour"] == t].iloc[0]
+        mine = rows[(rows["t"] == t) & (rows["panel"] == panel)].iloc[0]
+        columns = [c for c in expected.index if c not in KEYS]
+        pd.testing.assert_series_equal(
+            mine[columns].astype(float), expected[columns].astype(float), check_names=False
+        )

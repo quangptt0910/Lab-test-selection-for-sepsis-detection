@@ -13,7 +13,13 @@ available and 0 where not), whatever target the models were trained on:
   ranking can matter). Tied predictions share their mean true value. The CIs are per fit and
   uncorrected: the summary states how many verdicts chance alone would put outside 0;
 - per fit, across panels: the true value of the panel with the largest VoI (the policy's argmax)
-  against a random panel and the best one.
+  against a random panel and the best one. Skipped for draw targets (`decisions: draws` in the
+  targets config, ADR-0012): there each draw is a decision of its own panel, with no choice
+  between panels.
+
+The summary counts the learnable panels per setup (a `learnable` verdict; mix: in a majority of
+its folds) and the mean AUTOC over every fit and panel: the inputs of the reduction screen's
+pre-registered pick (ADR-0012).
 
 Training side only (the stored folds of each fit's own rows); no eval side, no test part. Writes
 `experiments/runs/<id>/` (`toc.parquet`, `summary.json`, `config.yaml`, `meta.json`; via
@@ -222,6 +228,49 @@ def cross_panel(
     }
 
 
+DRAWS_SKIP = "draw targets: each draw is a decision of its own panel, no cross-panel choice"
+
+
+def _learnable_panels(fits: Sequence[Mapping[str, Any]], setup: str) -> int:
+    """Panels of `setup` with a `learnable` verdict. With outer folds (mix) a panel counts only if
+    it is learnable in a majority of the folds, so one fold's chance CI cannot count alone."""
+    mine = [f for f in fits if f["setup"] == setup]
+    folds = {f["outer_fold"] for f in mine}
+    wins: dict[str, int] = {}
+    for f in mine:
+        wins[f["panel"]] = wins.get(f["panel"], 0) + (f["verdict"] == "learnable")
+    return sum(2 * n > len(folds) for n in wins.values())
+
+
+def screen_summary(
+    fits: Sequence[Mapping[str, Any]],
+    crosses: Sequence[Mapping[str, Any]],
+    *,
+    ci: float,
+    draws: bool,
+) -> dict[str, Any]:
+    """`summary.json`: verdict counts, the chance count outside 0, the learnable panels per setup
+    (mix: learnable in a majority of its folds), the mean AUTOC, the fits and the cross-panel
+    check (None with `draws`, and why)."""
+    counts = pd.Series([f["verdict"] for f in fits]).value_counts().to_dict()
+    # One CI per fit and panel, uncorrected: about (1 - ci) of the tested fits fall outside 0 by
+    # chance alone, so a target switch rests on agreement across fits, not on single panels.
+    tested = sum(f["verdict"] != "no_value" for f in fits)
+    setups = sorted({f["setup"] for f in fits})
+    summary: dict[str, Any] = {
+        "verdicts": counts,
+        "ci": ci,
+        "expected_outside_zero_by_chance": round(tested * (1 - ci), 1),
+        "learnable_by_setup": {s: _learnable_panels(fits, s) for s in setups},
+        "mean_autoc": float(np.mean([f["autoc_est"] for f in fits])) if fits else None,
+        "fits": list(fits),
+        "cross_panel": None if draws else list(crosses),
+    }
+    if draws:
+        summary["cross_panel_skipped"] = DRAWS_SKIP
+    return summary
+
+
 def _units(targets: Mapping[str, pd.DataFrame], setups: Sequence[str]) -> list[tuple[str, Any]]:
     units: list[tuple[str, Any]] = []
     for setup in setups:
@@ -270,6 +319,7 @@ def main(
     dev = run_experiment.load_dev_tables(source_cfg)
     inputs = load_voi_inputs(cfg.targets_config, source_dir, dev)
     folds = dev.split.set_index("patient_id")["fold"]
+    draws = targets_cfg.decisions == "draws"  # per-panel decisions: no cross-panel check
 
     # 3. Every fit: out-of-fold VoI, per-panel TOC/AUTOC, the cross-panel check.
     curves, fits, crosses = [], [], []
@@ -293,19 +343,22 @@ def main(
             )
             curves += [{**unit, "panel": panel, **row} for row in curve]
             fits.append({**unit, "panel": panel, **summary})
-        crosses.append(
-            {
-                **unit,
-                **cross_panel(
-                    rows,
-                    predicted,
-                    true,
-                    reps=cfg.reps,
-                    rng=np.random.default_rng([cfg.seed, u, len(PANEL_NAMES)]),
-                    level=cfg.ci,
-                ),
-            }
-        )
+        if draws:
+            print(f"[voi-screen] {setup} outer {outer}: cross-panel check skipped", flush=True)
+        else:
+            crosses.append(
+                {
+                    **unit,
+                    **cross_panel(
+                        rows,
+                        predicted,
+                        true,
+                        reps=cfg.reps,
+                        rng=np.random.default_rng([cfg.seed, u, len(PANEL_NAMES)]),
+                        level=cfg.ci,
+                    ),
+                }
+            )
         print(
             f"[voi-screen] {setup} outer {outer}: {rows['patient_id'].nunique()} patients, "
             f"{time.perf_counter() - t0:.0f} s",
@@ -321,18 +374,9 @@ def main(
     curve_table = pd.DataFrame(curves)
     curve_table["outer_fold"] = curve_table["outer_fold"].astype("Int64")
     curve_table.to_parquet(partial / "toc.parquet", index=False)
-    counts = pd.Series([f["verdict"] for f in fits]).value_counts().to_dict()
-    # One CI per fit and panel, uncorrected: about (1 - ci) of the tested fits fall outside 0 by
-    # chance alone, so a target switch rests on agreement across fits, not on single panels.
+    summary = screen_summary(fits, crosses, ci=cfg.ci, draws=draws)
+    counts, by_chance = summary["verdicts"], summary["expected_outside_zero_by_chance"]
     tested = sum(f["verdict"] != "no_value" for f in fits)
-    by_chance = round(tested * (1 - cfg.ci), 1)
-    summary = {
-        "verdicts": counts,
-        "ci": cfg.ci,
-        "expected_outside_zero_by_chance": by_chance,
-        "fits": fits,
-        "cross_panel": crosses,
-    }
     (partial / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     meta = {
         "id": cfg.id,
@@ -357,7 +401,15 @@ def main(
             ["setup", "outer_fold", "panel", "mean", "autoc_est", "autoc_lo", "autoc_hi", "verdict"]
         ]
         print(table.to_string(index=False, float_format=lambda x: f"{x:.5f}"))
-        print(pd.DataFrame(crosses).to_string(index=False, float_format=lambda x: f"{x:.5f}"))
+        if draws:
+            print(f"[voi-screen] cross-panel check skipped ({DRAWS_SKIP})")
+        else:
+            print(pd.DataFrame(crosses).to_string(index=False, float_format=lambda x: f"{x:.5f}"))
+    print(
+        f"[voi-screen] learnable panels per setup (mix: majority of folds): "
+        f"{summary['learnable_by_setup']}; "
+        f"mean AUTOC {summary['mean_autoc']}"
+    )
     print(
         f"[voi-screen] verdicts over {len(fits)} fits: {counts}; about {by_chance} of the "
         f"{tested} tested would fall outside 0 by chance at ci {cfg.ci} (uncorrected)"

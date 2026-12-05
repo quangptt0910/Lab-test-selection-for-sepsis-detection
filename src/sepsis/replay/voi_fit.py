@@ -239,6 +239,43 @@ def lambda_from_quantile(
     return float(np.quantile(best.to_numpy(dtype=float), q))
 
 
+def lambda_for_drop_share(
+    rows: pd.DataFrame, voi: np.ndarray, costs: Mapping[str, float], q: float
+) -> float:
+    """λ of the reduction policy for one fit (ADR-0012): the q-quantile, over the fit's training
+    draws (one per row of `rows`), of VoI_P / cost_P, so it drops about a share q of them.
+
+    `voi` is aligned with `rows` (`oof_voi`); a NaN VoI is skipped. Never clipped: below 0 it
+    keeps draws whose VoI is below 0 too. Only training rows go in, so λ is frozen on the
+    training side."""
+    if isinstance(q, bool) or not isinstance(q, int | float) or not 0 < q < 1:
+        raise ValueError(f"the drop share must be in (0, 1), got {q!r}")
+    voi = np.asarray(voi, dtype=float)
+    if voi.shape != (len(rows),):
+        raise ValueError(f"voi must be aligned with the rows: {voi.shape} vs {len(rows)} rows")
+    unpriced = sorted(set(rows["panel"]) - set(costs))
+    if unpriced:
+        raise ValueError(f"no cost for the panels {unpriced}")
+    per_cost = voi / rows["panel"].map(costs).to_numpy(dtype=float)
+    per_cost = per_cost[np.isfinite(per_cost)]
+    if not per_cost.size:
+        raise ValueError("no finite VoI at any training draw; λ cannot be set")
+    return float(np.quantile(per_cost, q))
+
+
+def train_drop_share(
+    rows: pd.DataFrame, voi: np.ndarray, costs: Mapping[str, float], lam: float
+) -> float:
+    """The share of the fit's training draws (`rows`, `voi` aligned) the reduction rule drops at
+    `lam`: keep iff VoI_P > lam x cost_P, strictly, so a draw at or below the price, or with a NaN
+    VoI, drops. With ties at λ this is above the drop share q that set λ (ADR-0012)."""
+    voi = np.asarray(voi, dtype=float)
+    if voi.shape != (len(rows),) or not len(rows):
+        raise ValueError(f"voi must be aligned with non-empty rows: {voi.shape} vs {len(rows)}")
+    per_cost = voi / rows["panel"].map(costs).to_numpy(dtype=float)
+    return float(np.mean(~(per_cost > lam)))
+
+
 def learnability(
     rows: pd.DataFrame,
     folds: pd.Series,

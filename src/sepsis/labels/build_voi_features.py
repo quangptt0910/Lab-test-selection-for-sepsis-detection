@@ -4,8 +4,10 @@
 
 For every decision row of the targets built by `sepsis.labels.build_voi` (same config), and every
 panel, the feature row at t of that panel's without view (`sepsis.labels.voi_features`), under the
-targets' base mask. The rows do not depend on the setup or outer fold (one record, one mask per
-patient), so each (patient, t, panel) is built once and every setup joins on it.
+targets' base mask. Draw targets (`decisions: draws`, ADR-0012) get a row per (patient, t, panel)
+of the targets only, in the draw scope (the as-recorded row at t). The rows do not depend on the
+setup or outer fold (one record, one mask per patient), so each (patient, t, panel) is built once
+and every setup joins on it.
 
 Writes `<cache_dir>/voi/<voi key>/features/<feature key>/rows.parquet` and `meta.json` (via
 `.partial`). The feature key hashes the target key and this code. An existing key is reused.
@@ -142,10 +144,12 @@ def main(
     if (out_dir / "meta.json").exists():
         print(f"[voi-features] cached: {out_dir}", flush=True)
         return 0
+    # every_rows: every panel at every decision row; draws: each panel at its own draws only.
+    keys = ROW_KEYS if cfg.decisions == "draws" else DECISION_KEYS
     decisions = (
-        pd.concat([t[DECISION_KEYS] for t in targets.values()], ignore_index=True)
+        pd.concat([t[keys] for t in targets.values()], ignore_index=True)
         .drop_duplicates()
-        .sort_values(DECISION_KEYS, kind="stable")
+        .sort_values(keys, kind="stable")
         .reset_index(drop=True)
     )
 
@@ -167,6 +171,7 @@ def main(
             features_config=features_config,
             base_masking_p=cfg.base_masking_p,  # the targets' mask (same config)
             masking_seed=cfg.masking_seed,
+            scope=cfg.scope,
         )
         parts.append(rows[[*ROW_KEYS, *columns]])
         print(

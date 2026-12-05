@@ -190,3 +190,85 @@ def test_screen_007_is_arm_006_on_the_masked_targets() -> None:
             "target": "soft0.03_h12",
         }
     )
+
+
+# --- Draw targets (M6-3, ADR-0012): per-panel decisions, no cross-panel argmax --------------------
+
+
+def _fits() -> list[dict]:
+    """A_to_B: CBC learnable. B_to_A: none. Mix, 5 folds: CBC learnable in fold 0 only (1 of 5),
+    CHEM learnable in folds 0, 1 and 2 (3 of 5, a majority)."""
+    rows = [
+        ("A_to_B", None, "CBC", "learnable", 0.02),
+        ("A_to_B", None, "CHEM", "underpowered", 0.0),
+        ("B_to_A", None, "CBC", "harmful", -0.01),
+    ]
+    for k in range(5):
+        rows.append(("mix", k, "CBC", "learnable" if k == 0 else "underpowered", 0.0))
+        rows.append(("mix", k, "CHEM", "learnable" if k < 3 else "no_value", 0.01))
+    return [
+        {"setup": s, "outer_fold": k, "panel": p, "verdict": v, "autoc_est": a}
+        for s, k, p, v, a in rows
+    ]
+
+
+def test_the_summary_counts_learnable_panels_per_setup_and_the_mean_autoc() -> None:
+    summary = screen.screen_summary(_fits(), [{"setup": "A_to_B"}], ci=0.95, draws=False)
+    # Mix counts a panel only if it is learnable in a majority of its folds: CHEM (3 of 5),
+    # not CBC (1 of 5), so one learnable fold alone cannot pick an arm.
+    assert summary["learnable_by_setup"] == {"A_to_B": 1, "B_to_A": 0, "mix": 1}
+    assert summary["mean_autoc"] == pytest.approx((0.02 - 0.01 + 5 * 0.01) / 13)
+    assert summary["verdicts"] == {
+        "learnable": 5,
+        "underpowered": 5,
+        "harmful": 1,
+        "no_value": 2,
+    }
+    assert summary["expected_outside_zero_by_chance"] == pytest.approx(round(11 * 0.05, 1))
+    assert summary["cross_panel"] == [{"setup": "A_to_B"}] and "cross_panel_skipped" not in summary
+
+
+def test_a_mix_panel_learnable_in_two_of_five_folds_does_not_count() -> None:
+    fits = [
+        {"setup": "mix", "outer_fold": k, "panel": "CBC", "verdict": v, "autoc_est": 0.0}
+        for k, v in enumerate(["learnable", "learnable", "harmful", "underpowered", "no_value"])
+    ]
+    assert screen.screen_summary(fits, [], ci=0.95, draws=True)["learnable_by_setup"] == {"mix": 0}
+
+
+def test_the_summary_of_draw_targets_skips_the_cross_panel_check() -> None:
+    summary = screen.screen_summary(_fits(), [], ci=0.95, draws=True)
+    assert summary["cross_panel"] is None
+    assert "draw" in summary["cross_panel_skipped"]
+
+
+def test_the_reduction_screens_are_the_two_arms_on_the_draw_targets() -> None:
+    def load(name: str):
+        return screen.load_screen_config(yaml.safe_load(Path(name).read_text(encoding="utf-8")))
+
+    hard, soft = load("configs/voi_screen_red_001.yaml"), load("configs/voi_screen_red_002.yaml")
+    assert (hard.id, soft.id) == ("voi-screen-red-001", "voi-screen-red-002")
+    for arm in (hard, soft):
+        assert arm.targets_config == Path("configs/voi_draws.yaml")
+        assert arm.true_value == "gain_h12" and arm.policy_override == {}
+    assert hard.policy_config == Path("configs/voi_policy.yaml")
+    assert soft.policy_config == Path("configs/voi_policy_006.yaml")
+    base = load("configs/voi_screen.yaml")
+    for field in ("source_run", "toc_q", "reps", "seed", "ci"):
+        assert getattr(hard, field) == getattr(soft, field) == getattr(base, field)
+
+
+@pytest.mark.slow
+def test_the_screen_on_draw_targets_skips_the_cross_panel_check(toy, capsys) -> None:  # noqa: F811
+    _setup(toy)
+    voi = toy["root"] / "voi_draws.yaml"
+    body = yaml.safe_load(Path("configs/voi_draws.yaml").read_text(encoding="utf-8"))
+    voi.write_text(yaml.safe_dump(body | {"source_run": "toy-src", "chunk_patients": 7}))
+    assert _run(toy, voi, targets_cli) == 0
+    assert _run(toy, voi, features_cli) == 0
+    assert _screen(toy, _screen_config(toy, voi, id="screen-draws")) == 0
+    out = toy["root"] / "experiments" / "runs" / "screen-draws"
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert summary["cross_panel"] is None and "draw" in summary["cross_panel_skipped"]
+    assert set(summary["learnable_by_setup"]) == {"A_to_B", "B_to_A", "mix"}
+    assert "cross-panel check skipped" in capsys.readouterr().out
