@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -61,6 +61,7 @@ class SetupResult:
     predictions: pd.DataFrame  # KEYS, kind (oof|scored), outer_fold, inner_fold, score, alarm
     folds: pd.DataFrame  # one row per model: patients, rows, fit and predict seconds
     seconds: float = 0.0
+    models: list[RiskModel] = field(default_factory=list)  # the scoring refits, if kept
 
 
 def _ids(table: pd.DataFrame) -> tuple[str, ...]:
@@ -134,6 +135,7 @@ def run_setup(
     score_jobs: int = 1,
     plans: Sequence[FoldPlan] | None = None,
     tune: Callable[..., ThresholdResult] | None = None,
+    keep_models: bool = False,
 ) -> SetupResult:
     """Fit, tune and score one setup.
 
@@ -144,6 +146,8 @@ def run_setup(
     `plans` (default `plan_setup(split, setup)`) and `tune` (default `tune_threshold`, same
     signature) exist for the final evaluation (`sepsis.eval.final_eval`), which scores the test
     part with plans of its own and tunes its pooled mix threshold with `tune_pooled_threshold`.
+    `keep_models` keeps each plan's scoring refit in `SetupResult.models` (the final evaluation
+    saves it); development runs keep none.
     """
     _check_aligned(tables, labels)
     start = time.perf_counter()
@@ -160,6 +164,8 @@ def run_setup(
         fit_rows, predict_rows = rows(fit_ids), rows(predict_ids)
         t0 = time.perf_counter()
         model = new_model().fit(X_train[fit_rows], y[fit_rows], weight[fit_rows])
+        if keep_models and fold_row["kind"] == "scored":
+            kept.append(model)
         t1 = time.perf_counter()
         scores = np.asarray(model.predict(X_eval[predict_rows]), dtype=float)
         fold_row.update(
@@ -173,6 +179,7 @@ def run_setup(
         return tables.targets.loc[predict_rows, KEYS].assign(score=scores).reset_index(drop=True)
 
     thresholds, curves, predictions, fold_rows, scored_parts = [], [], [], [], []
+    kept: list[RiskModel] = []
     tune = tune_threshold if tune is None else tune
     for plan in plan_setup(split, setup) if plans is None else plans:
         oof_parts = []
@@ -224,6 +231,7 @@ def run_setup(
         ),
         folds=pd.DataFrame(fold_rows),
         seconds=round(time.perf_counter() - start, 1),
+        models=kept,
     )
 
 

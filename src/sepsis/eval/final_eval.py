@@ -15,11 +15,21 @@ Guards, all before any patient is loaded: the final config and every experiment 
 checked; ids already in the LOG and finished run folders are refused; the tree must be clean,
 HEAD must carry the config's tag, and the configs and every file under src/ and configs/ must be
 tracked. Each run's config must equal its reference run's stored config (except id, note and
-hypothesis), and the threshold grid that run's stored grid. Then, still before any test patient
+hypothesis), the threshold grid that run's stored grid, and its model type must have a saved-model
+format (`sepsis.eval.model_files`). Then, still before any test patient
 is loaded, the reference run is reproduced on dev: A_to_B through the runner's single-plan path
 (the path the pooled mix model takes), scores and tuned threshold, and the A_to_B and B_to_A
 refits (`sepsis.eval.refit.check_against_run`). After each setup, every model must have been
 fitted on dev patients only and every scored row must be a planned test patient.
+
+Each setup folder also gets the model that scored test (`model.txt` and `model.joblib` for
+LightGBM, `model.json` for rule models) and `calibration.json` (threshold, and the Platt map fitted
+on the training side's out-of-fold scores, `platt_from_oof`); their sha256 and the LightGBM,
+joblib, statsmodels and Python versions go into `meta.json`. The fixed trigger's run
+(`operating_points.news_trigger.run`) must be a `news_score` run. Secondary operating points
+(`operating_points`: persistence alerts, NEWS's fixed trigger) are computed afterwards from the
+saved outputs
+(`sepsis.eval.operating_points`), never here.
 
 Each run folder is written as `<id>.partial`, renamed, then its LOG row (eval `test`) is appended,
 as in `sepsis.eval.run_experiment`. A crashed run may be rerun unchanged (`--runs`).
@@ -29,11 +39,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +56,7 @@ import yaml
 from sepsis.config import EVAL_CONFIG, FEATURES_CONFIG, PROTOCOL_CONFIG, load_yaml
 from sepsis.data.panels import PREPROCESSING_CONFIG
 from sepsis.data.splits import cross_hospital, load_patient_hours, load_project_split, mix_folds
-from sepsis.eval.bootstrap import validate_bootstrap_settings
+from sepsis.eval.bootstrap import PlattFitError, platt_from_oof, validate_bootstrap_settings
 from sepsis.eval.experiment_config import (
     ID_PATTERN,
     check_model_type,
@@ -52,6 +64,8 @@ from sepsis.eval.experiment_config import (
     validate_experiment_config,
 )
 from sepsis.eval.measures import seconds_per_patient_hour, sensitivity_specificity
+from sepsis.eval.model_files import check_savable, save_model_files, sha256_file
+from sepsis.eval.operating_points import check_news_trigger_model, validate_operating_points
 from sepsis.eval.refit import (
     CROSS_HOSPITAL,
     SCORE_ATOL,
@@ -91,7 +105,7 @@ from sepsis.eval.threshold import SETUPS, tune_pooled_threshold, tune_threshold
 from sepsis.labels.utility import UtilityConstants
 from sepsis.risk.base import RiskModel
 
-TOP_KEYS = {"tag", "reference_run", "runs", "bootstrap"}
+TOP_KEYS = {"tag", "reference_run", "runs", "bootstrap", "operating_points"}
 RUN_KEYS = {"id", "config", "note", "reference"}
 # Keys a run's experiment config may differ in from its reference run's stored config.
 FREE_KEYS = {"id", "note", "hypothesis"}
@@ -186,6 +200,7 @@ def validate_final_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
     if len(set(ids)) != len(ids):
         raise ValueError("run ids must be distinct")
     validate_bootstrap_settings(cfg["bootstrap"])
+    validate_operating_points(cfg["operating_points"], run_ids=set(ids))
     return dict(cfg)
 
 
@@ -245,8 +260,11 @@ def run_final_setup(
         score_jobs=score_jobs,
         plans=plans,
         tune=tune_pooled_threshold if setup == "mix" else tune_threshold,
+        keep_models=True,
     )
     check_fitted_on_dev(plans, split, result)
+    if len(result.models) != 1:  # the model that scored test is saved with the run
+        raise ValueError(f"{setup}: expected one scoring model, got {len(result.models)}")
     return result
 
 
@@ -386,6 +404,54 @@ def setup_measures(
     return out
 
 
+TRAINING_SIDE = {"A_to_B": "A-dev", "B_to_A": "B-dev", "mix": "A-dev + B-dev"}
+
+
+def calibration_record(
+    result: SetupResult,
+    labels: pd.DataFrame,
+    split: pd.DataFrame,
+    constants: UtilityConstants,
+) -> dict[str, Any]:
+    """`calibration.json` of one setup: its frozen threshold and the Platt map fitted on its
+    training side's out-of-fold scores (`platt_from_oof`, scored hours only).
+
+    A Platt map with no finite fit (`PlattFitError`) is recorded as `platt: null` with the
+    reason, so a one-time final run is not lost to it; calibration is then never computed from
+    it. Any other error, a patient outside the training side (`ThresholdLeakError`) included,
+    stops the run."""
+    (threshold,) = [t["threshold"] for t in result.thresholds]
+    oof = result.predictions[result.predictions["kind"] == "oof"]
+    record: dict[str, Any] = {
+        "setup": result.setup,
+        "training_side": TRAINING_SIDE[result.setup],
+        "training_patients": int(oof["patient_id"].nunique()),
+        "threshold": float(threshold),
+        "alarm": "score > threshold",
+        "platt_fitted_on": "training-side out-of-fold scores, scored hours only",
+    }
+    try:
+        a, b = platt_from_oof(labels, result.predictions, split, result.setup, constants)
+    except PlattFitError as error:
+        return {**record, "platt": None, "platt_error": str(error)}
+    return {**record, "platt": {"a": a, "b": b}}
+
+
+def write_model_files(
+    folder: Path,
+    result: SetupResult,
+    labels: pd.DataFrame,
+    split: pd.DataFrame,
+    constants: UtilityConstants,
+) -> dict[str, str]:
+    """The setup's scoring model (`save_model_files`; `run_final_setup` checked there is one)
+    and `calibration.json` in `folder`; returns {file name: sha256}."""
+    calibration = calibration_record(result, labels, split, constants)
+    files = save_model_files(result.models[0], folder, threshold=calibration["threshold"])
+    write_json(folder / "calibration.json", calibration)
+    return {**files, "calibration.json": sha256_file(folder / "calibration.json")}
+
+
 # --- CLI ------------------------------------------------------------------------------------------
 
 
@@ -419,9 +485,16 @@ def main(
     for run in runs:
         cfg = validate_experiment_config(load_yaml(Path(run["config"])), features_config)
         check_model_type(cfg)
+        check_savable(cfg["model"]["type"])
         if set(cfg["split"]["setups"]) != set(SETUPS):
             raise ValueError(f"{run['config']}: the final evaluation runs every setup {SETUPS}")
         configs[run["id"]] = {**cfg, "id": run["id"], "note": run["note"]}
+    trigger = final["operating_points"]["news_trigger"]["run"]
+    (trigger_run,) = [run for run in final["runs"] if run["id"] == trigger]
+    trigger_cfg = validate_experiment_config(
+        load_yaml(Path(trigger_run["config"])), features_config
+    )
+    check_news_trigger_model(trigger_cfg["model"]["type"], trigger)
     log_path = root / LOG_PATH
     logged = sorted(set(configs) & logged_ids(log_path))
     if logged:
@@ -494,6 +567,7 @@ def main(
             dev=dev,
             results=results,
             labels=labels,
+            split=split,
             features_config=features_config,
             grid=grid,
             limits=limits,
@@ -525,6 +599,7 @@ def _write_run(
     dev: DevData,
     results: Mapping[str, SetupResult],
     labels: pd.DataFrame,
+    split: pd.DataFrame,
     features_config: Mapping[str, Any],
     grid: Mapping[str, float],
     limits: Mapping[str, Any],
@@ -545,6 +620,10 @@ def _write_run(
     )
     scores = write_setup_results(partial, results)
     write_json(partial / "measures.json", setup_measures(results, labels, dev.settings.labels))
+    model_files = {
+        setup: write_model_files(partial / setup, result, labels, split, dev.settings.labels)
+        for setup, result in results.items()
+    }
     today = date.today().isoformat()
     write_json(
         partial / "meta.json",
@@ -559,6 +638,11 @@ def _write_run(
             "cache": dev.cache,
             "versions": versions(),
             "setup_seconds": {s: r.seconds for s, r in results.items()},
+            "model_files": model_files,
+            "model_versions": {
+                "python": platform.python_version(),
+                **{p: version(p) for p in ("lightgbm", "joblib", "statsmodels")},
+            },
             **meta,
         },
     )

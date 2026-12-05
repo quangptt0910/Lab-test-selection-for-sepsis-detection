@@ -32,13 +32,16 @@ runs:
     config: configs/b0_rules.yaml
     reference: b0-001
     note: "B0 rule reference for the paired B2 - B0 CI"
+  - id: final-news
+    config: configs/news_rules.yaml
+    reference: news-001
+    note: "partial NEWS2 reference: tuned threshold; fixed trigger >= 5 in operating_points"
 
 # Patient bootstrap of the saved test outputs (sepsis.eval.bootstrap.bootstrap_measures, computed
 # afterwards from the run folders; fixed here, before the tag and before any test number is seen).
 # Resamples are stratified by septic; every measure and both runs of a paired difference use the
 # same draws. Percentile CIs over the finite draws (undefined draws dropped and counted).
-# Definitions in the module docstring of sepsis.eval.bootstrap. ICI/E50/E90 are not listed: they
-# wait for the owner's choice of smoother.
+# Definitions in the module docstring of sepsis.eval.bootstrap.
 bootstrap:
   resamples: 2000
   level: 0.95
@@ -57,3 +60,29 @@ bootstrap:
     - scaled_brier
   paired: [utility, auroc, auprc, patient_sensitivity]   # B2 - B0 on the same draws
   reliability_bins: 10             # point-only reliability curve, equal-count bins (project_assumption)
+  # Point-only ICI / E50 / E90 (Austin & Steyerberg 2019): LOWESS of the label on the display
+  # probability over the scored hours (statsmodels.nonparametric.lowess, local linear), then the
+  # mean / median / 90th percentile of |smoothed - predicted|. project_assumption, fixed before the
+  # tag, never tuned:
+  #   frac 0.75: the default span of R's loess(), which the paper's code uses (R fits local
+  #     quadratics, statsmodels local lines);
+  #   delta 0.005 (probability units): hours within 0.005 of the last fitted one are linearly
+  #     interpolated, so at most ~200 local fits over [0, 1]; ~0.8 s on 400k synthetic hours;
+  #   it 0: no robustness iterations (R's loess default family "gaussian"); down-weighting
+  #     "outlying" 0/1 labels would bias the curve of a binary outcome.
+  ici_lowess: {frac: 0.75, delta: 0.005, it: 0}
+
+# Secondary operating points (M8-1 slice 4), computed afterwards from the saved test outputs and
+# scored by the official scorer and the same bootstrap draws (bootstrap_measures(secondary=...));
+# reported next to the primary alarm, never replacing it. Nothing is refit or tuned
+# (sepsis.eval.operating_points). Fixed before the tag.
+operating_points:
+  # Alert persistence: an alert at row t when at least `alarms` of rows t - window_rows + 1 ... t
+  # are alarms (rows, ADR-0005; at the stay start only the rows that exist). 3 of 5 from SepsisAI
+  # (Gupta et al. 2024, PLOS Digit Health). project_assumption, never tuned. Reported on dev for
+  # b2-001 first: uv run python -m sepsis.eval.operating_points b2-001
+  persistence: {alarms: 3, window_rows: 5}
+  # NEWS2's clinical trigger (Royal College of Physicians 2017; external_spec): alarm when the
+  # score is >= 5, inclusive, unlike the tuned alarm score > threshold (ADR-0007). On the integer
+  # NEWS score, >= 5 equals > 4. Applied to the saved scores of `run` only.
+  news_trigger: {run: final-news, score_at_least: 5}

@@ -14,16 +14,20 @@ from sepsis.data.panels import PANELS_CONFIG
 from sepsis.eval.bootstrap import (
     CI_MEASURES,
     PAIRED_MEASURES,
+    PlattFitError,
     as_recorded_labs_per_patient_day,
     auroc,
     bootstrap_measures,
     brier,
+    calibration_errors,
     calibration_intercept,
     calibration_slope,
     false_alarm_hours_per_patient_day,
     finite_interval,
     fit_platt,
+    ici_points,
     lead_time_points,
+    lowess_well_posed,
     measure_parts,
     patient_ppv,
     patient_sensitivity,
@@ -311,6 +315,86 @@ def test_reliability_curve_in_equal_count_bins() -> None:
     assert curve["rows"].tolist() == [2, 2]
 
 
+# --- ICI / E50 / E90 (LOWESS calibration curve, point estimates) ---------------------------------
+
+LOWESS = {"frac": 0.75, "delta": 0.0, "it": 0}
+LOGIT = lambda p: float(np.log(p / (1 - p)))  # noqa: E731
+
+
+def test_calibration_errors_by_hand() -> None:
+    # |smoothed - predicted| = 0, 0.1, 0.3, 0.4, 0: mean 0.16, median 0.1, 90th percentile
+    # (linear between order statistics, as R's default) 0.3 + 0.6 * (0.4 - 0.3) = 0.36.
+    out = calibration_errors(
+        np.array([0.1, 0.2, 0.3, 0.4, 0.5]), np.array([0.1, 0.3, 0.6, 0.0, 0.5])
+    )
+    assert out == pytest.approx({"ici": 0.16, "e50": 0.1, "e90": 0.36})
+
+
+def _levels(groups):
+    """Scored one-hour patients: (display probability, positives, rows) per group."""
+    rows = []
+    for p, positives, n in groups:
+        rows += [(LOGIT(p), 1, positives), (LOGIT(p), 0, n - positives)]
+    return measure_parts(*_calibration_rows([r for r in rows if r[2]]), C, IDENTITY)
+
+
+def test_ici_is_zero_on_a_perfectly_calibrated_toy() -> None:
+    # 10 hours shown 0.1 with 1 positive, 10 shown 0.9 with 9. With two display values the local
+    # linear fit at each value is that value's observed rate (the other value sits at the
+    # neighbourhood's edge, tricube weight 0), so the curve equals the prediction everywhere.
+    parts = _levels([(0.1, 1, 10), (0.9, 9, 10)])
+    assert ici_points(parts, LOWESS) == pytest.approx(
+        {"ici": 0.0, "e50": 0.0, "e90": 0.0}, abs=1e-9
+    )
+
+
+def test_ici_of_a_shifted_toy() -> None:
+    # Observed rates 0.1 (10 hours) and 0.9 (20 hours), shown as 0.2 and 0.6: errors 0.1 on 10
+    # hours and 0.3 on 20. ICI = (10 * 0.1 + 20 * 0.3) / 30 = 7/30; E50 = E90 = 0.3.
+    parts = _levels([(0.2, 1, 10), (0.6, 18, 20)])
+    assert ici_points(parts, LOWESS) == pytest.approx({"ici": 7 / 30, "e50": 0.3, "e90": 0.3})
+
+
+def test_ici_uses_scored_hours_only() -> None:
+    # S: SepsisLabel 1 from row 0, t_sepsis 6; rows 10, 11 (dt 4, 5 > dt_late) are weight 0.
+    # Scored: S's rows 0..9 shown 0.9 (10 positives) with 8 positive and 2 negative one-hour
+    # patients -> 18 of 20 at 0.9; 1 positive and 9 negative one-hour patients at 0.1 -> 1 of 10.
+    # Perfectly calibrated: ICI 0. S's rows 10, 11 are shown 0.1 with label 1; were they kept,
+    # the 0.1 rate would be 3/12 and the ICI positive.
+    s_labels = pd.DataFrame({"patient_id": "S", "hour": range(12), "SepsisLabel": 1})
+    s_preds = s_labels[["patient_id", "hour"]].assign(
+        score=[LOGIT(0.9)] * 10 + [LOGIT(0.1)] * 2, alarm=0
+    )
+    groups = [(LOGIT(0.9), 1, 8), (LOGIT(0.9), 0, 2), (LOGIT(0.1), 1, 1), (LOGIT(0.1), 0, 9)]
+    labels, preds = _calibration_rows(groups)
+    parts = measure_parts(
+        pd.concat([labels, s_labels], ignore_index=True),
+        pd.concat([preds, s_preds], ignore_index=True),
+        C,
+        IDENTITY,
+    )
+    assert len(parts.cal_logit) == 30
+    assert ici_points(parts, LOWESS) == pytest.approx(
+        {"ici": 0.0, "e50": 0.0, "e90": 0.0}, abs=1e-9
+    )
+
+
+def test_lowess_is_refused_where_a_neighbourhood_has_one_distinct_value() -> None:
+    # n = 40, frac 0.75: k = 30 neighbours. 30 hours share 0.6: their neighbourhood is that one
+    # value (radius 0), so the local fit is undefined.
+    tied = np.r_[np.full(30, 0.6), np.full(10, 0.2)]
+    assert not lowess_well_posed(tied, 0.75)
+    parts = _levels([(0.2, 1, 10), (0.6, 27, 30)])
+    assert ici_points(parts, LOWESS) == {"ici": None, "e50": None, "e90": None}
+    # n = 22, k = 16: one hour at 0.95 whose 15 other neighbours all sit at 0.6, the
+    # neighbourhood's edge (weight 0): one weighted row, no fit.
+    lone = np.r_[0.95, np.full(21, 0.6)]
+    assert not lowess_well_posed(lone, 0.75)
+    # Below k: 20 of 30 at one value (k = 22), and the shifted toy above, are fine.
+    assert lowess_well_posed(np.r_[np.full(20, 0.6), np.full(10, 0.2)], 0.75)
+    assert lowess_well_posed(np.linspace(0.01, 0.99, 50), 0.75)
+
+
 # --- Point-only extras ---------------------------------------------------------------------------
 
 
@@ -339,6 +423,7 @@ SETTINGS = {
     "measures": list(CI_MEASURES),
     "paired": list(PAIRED_MEASURES),
     "reliability_bins": 2,
+    "ici_lowess": {"frac": 0.75, "delta": 0.0, "it": 0},
 }
 
 
@@ -415,11 +500,38 @@ def test_a_platt_fit_that_does_not_exist_is_refused() -> None:
     # Only S's out-of-fold rows, all label 1: no finite maximum-likelihood map.
     labels, run = _oof_run()
     only_septic = run[(run["patient_id"] == "S") | (run["kind"] == "scored")]
-    with pytest.raises(ValueError, match="finite"):
+    with pytest.raises(PlattFitError, match="finite"):
         platt_from_oof(labels, only_septic, SPLIT, "A_to_B", C)
+    assert issubclass(PlattFitError, ValueError)
 
 
 def test_auprc_is_nan_on_a_resample_without_positive_rows() -> None:
     parts = _one_row_patients([0.9, 0.8, 0.7, 0.1], [1, 0, 1, 0])
     # a and c (the positives) not drawn.
     assert np.isnan(weighted_auprc(parts, np.array([[0, 1, 0, 1]]))).all()
+
+
+def test_the_driver_reports_the_ici_points_with_its_lowess_settings() -> None:
+    a, _, _ = _run_parts(0.0)
+    out = bootstrap_measures(a, SETTINGS)
+    assert {k: out["point"][k] for k in ("ici", "e50", "e90")} == ici_points(
+        a, SETTINGS["ici_lowess"]
+    )
+    assert out["point"]["ici"] is not None
+
+
+@pytest.mark.parametrize(
+    "lowess",
+    [
+        {"frac": 0.0, "delta": 0.0, "it": 0},
+        {"frac": 1.5, "delta": 0.0, "it": 0},
+        {"frac": 0.75, "delta": -0.1, "it": 0},
+        {"frac": 0.75, "delta": 0.0, "it": -1},
+        {"frac": 0.75, "delta": 0.0, "it": 0.5},
+        {"frac": 0.75, "delta": 0.0},
+        {"frac": 0.75, "delta": 0.0, "it": 0, "span": 1},
+    ],
+)
+def test_bad_lowess_settings_are_refused(lowess) -> None:
+    with pytest.raises(ValueError, match="ici_lowess"):
+        validate_bootstrap_settings({**SETTINGS, "ici_lowess": lowess})

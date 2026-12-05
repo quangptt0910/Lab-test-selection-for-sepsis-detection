@@ -203,7 +203,7 @@ def clinical_metrics(
 # --- Backfill CLI ---------------------------------------------------------------------------------
 
 
-def _scored_alarms(setup_dir: Path) -> pd.DataFrame:
+def scored_alarms(setup_dir: Path) -> pd.DataFrame:
     """The scored predictions of one setup folder, with `alarm`. An experiment run's table also
     holds out-of-fold rows (`kind`) and may lack `alarm`: then the frozen threshold of each outer
     fold applies (`thresholds.json`, `score > threshold` strictly, as the runner does)."""
@@ -241,7 +241,7 @@ def backfill(
         folder = Path(run_dir) / setup
         if not (folder / "predictions.parquet").exists():
             continue
-        predictions = _scored_alarms(folder)
+        predictions = scored_alarms(folder)
         path = folder / "requests.parquet"
         requests = pd.read_parquet(path) if path.exists() else None
         if setup != "mix":

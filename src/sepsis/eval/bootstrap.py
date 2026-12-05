@@ -29,14 +29,16 @@ Definitions:
   Brier = 1 - Brier / (ybar * (1 - ybar)) with ybar the resample's prevalence.
 Point estimates only: lead time median and quartiles, per-hour sensitivity/specificity, the
 any-alarm share, the reliability curve (equal-count bins of p), labs per patient-day of
-AS_RECORDED (the record's draws).
+AS_RECORDED (the record's draws), and ICI / E50 / E90 (Austin & Steyerberg 2019): on the scored
+hours, the LOWESS curve of the label on p (`statsmodels.nonparametric.lowess`, `frac`, `delta`
+and `it` from `bootstrap.ici_lowess`), then the mean, median and 90th percentile of
+|smoothed - p| over those hours. They are None where the smoother is undefined: a neighbourhood
+of `frac` x hours with fewer than two weighted rows (`lowess_well_posed`), which only a display
+probability with few distinct values (a rule score) can produce.
 
 A resample can make a measure undefined (one class, or one display value, among its calibration
 rows); the measure is then NaN for that draw, and the interval is taken over the finite draws,
 with the number dropped reported beside it.
-
-ICI, E50 and E90 are not here: they are defined on a smoothed calibration curve, and the smoother
-is the owner's method choice, still open.
 """
 
 from __future__ import annotations
@@ -48,6 +50,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from scipy.special import expit
+from statsmodels.nonparametric.smoothers_lowess import lowess
 
 from sepsis.eval.measures import (
     PatientParts,
@@ -66,6 +69,10 @@ from sepsis.replay.baselines import drawn_panels
 KEYS = ["patient_id", "hour"]
 NEWTON_STEPS = 100  # logistic fits converge in a handful of steps; this only caps a bad case
 NEWTON_TOL = 1e-12
+
+
+class PlattFitError(ValueError):
+    """The Platt map has no finite maximum-likelihood fit on the given rows."""
 
 
 # --- Parts ---------------------------------------------------------------------------------------
@@ -286,7 +293,7 @@ def platt_from_oof(
         merged["scored"].to_numpy(dtype=float),
     )
     if not (np.isfinite(a) and np.isfinite(b)):
-        raise ValueError(
+        raise PlattFitError(
             f"{setup}: the Platt map has no finite fit on these out-of-fold rows (a {a}, b {b}); "
             "calibration is never computed from a NaN map"
         )
@@ -340,6 +347,15 @@ CI_MEASURES: dict[str, Measure] = {
     "scaled_brier": scaled_brier,
 }
 PAIRED_MEASURES = ("utility", "auroc", "auprc", "patient_sensitivity")
+# The CI measures that depend on the alarm; a secondary operating point (persistence alerts, a
+# fixed trigger) changes only these. Ranking and calibration measures use the score alone.
+ALARM_MEASURES = (
+    "utility",
+    "patient_sensitivity",
+    "patient_specificity",
+    "patient_ppv",
+    "false_alarm_hours_per_patient_day",
+)
 
 
 # --- Point estimates ------------------------------------------------------------------------------
@@ -371,6 +387,66 @@ def reliability_curve(parts: MeasureParts, *, bins: int) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def calibration_errors(predicted: np.ndarray, smoothed: np.ndarray) -> dict[str, float]:
+    """ICI, E50 and E90 from the smoothed calibration curve at each hour: the mean, median and
+    90th percentile (numpy's default linear interpolation, R's type 7) of |smoothed - predicted|."""
+    error = np.abs(np.asarray(smoothed, dtype=float) - np.asarray(predicted, dtype=float))
+    return {
+        "ici": float(error.mean()),
+        "e50": float(np.quantile(error, 0.5)),
+        "e90": float(np.quantile(error, 0.9)),
+    }
+
+
+def _neighbours(n: int, frac: float) -> int:
+    """statsmodels' neighbourhood size: int(frac * n), at least 2 and at most n."""
+    return min(n, max(2, int(frac * n + 1e-10)))
+
+
+def lowess_well_posed(x: np.ndarray, frac: float) -> bool:
+    """True if every LOWESS neighbourhood (the k = frac * n nearest x) has at least two rows of
+    positive tricube weight, i.e. rows strictly inside its radius.
+
+    It fails exactly when (a) k or more rows share one x (radius 0), or (b) an x held by one row
+    has k - 1 or more rows at its nearest distance (all on the radius, weight 0). statsmodels then
+    returns NaN or the row's own label instead of a fit, so the curve would be meaningless."""
+    x = np.asarray(x, dtype=float)
+    if len(x) < 2:
+        return False
+    k = _neighbours(len(x), frac)
+    values, counts = np.unique(x, return_counts=True)
+    if counts.max() >= k:
+        return False
+    for i in np.flatnonzero(counts == 1):
+        left = values[i] - values[i - 1] if i > 0 else np.inf
+        right = values[i + 1] - values[i] if i + 1 < len(values) else np.inf
+        nearest = min(left, right)
+        at_nearest = (counts[i - 1] if left == nearest else 0) + (
+            counts[i + 1] if right == nearest else 0
+        )
+        if at_nearest >= k - 1:
+            return False
+    return True
+
+
+def ici_points(parts: MeasureParts, settings: Mapping[str, Any]) -> dict[str, float | None]:
+    """ICI / E50 / E90 of the display probability on the scored hours (`calibration_errors` of
+    the LOWESS curve of the label on p). `settings`: `bootstrap.ici_lowess` (`frac`, `delta` in
+    probability units, `it`). None where `lowess_well_posed` fails."""
+    p, y = expit(parts.cal_logit), parts.cal_y
+    if not lowess_well_posed(p, float(settings["frac"])):
+        return {"ici": None, "e50": None, "e90": None}
+    smoothed = lowess(
+        y,
+        p,
+        frac=float(settings["frac"]),
+        it=int(settings["it"]),
+        delta=float(settings["delta"]),
+        return_sorted=False,
+    )
+    return calibration_errors(p, smoothed)
+
+
 def as_recorded_labs_per_patient_day(
     record: pd.DataFrame, panels_config: Mapping[str, Any]
 ) -> float:
@@ -385,7 +461,16 @@ def as_recorded_labs_per_patient_day(
 
 # --- Driver ---------------------------------------------------------------------------------------
 
-SETTING_KEYS = {"resamples", "level", "seed", "measures", "paired", "reliability_bins"}
+SETTING_KEYS = {
+    "resamples",
+    "level",
+    "seed",
+    "measures",
+    "paired",
+    "reliability_bins",
+    "ici_lowess",
+}
+LOWESS_KEYS = {"frac", "delta", "it"}
 
 
 def validate_bootstrap_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
@@ -408,7 +493,22 @@ def validate_bootstrap_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
     bad = sorted(set(settings["paired"]) - set(PAIRED_MEASURES))
     if bad:
         raise ValueError(f"bootstrap.paired: {bad} not in {list(PAIRED_MEASURES)}")
+    validate_lowess_settings(settings["ici_lowess"])
     return dict(settings)
+
+
+def validate_lowess_settings(lowess_settings: Mapping[str, Any]) -> None:
+    """Raise `ValueError` unless `bootstrap.ici_lowess` holds `frac` in (0, 1], `delta` >= 0 and
+    an integer `it` >= 0."""
+    if not isinstance(lowess_settings, Mapping) or set(lowess_settings) != LOWESS_KEYS:
+        raise ValueError(f"bootstrap.ici_lowess must hold exactly the keys {sorted(LOWESS_KEYS)}")
+    frac, delta, it = (lowess_settings[k] for k in ("frac", "delta", "it"))
+    if isinstance(frac, bool) or not isinstance(frac, int | float) or not 0 < frac <= 1:
+        raise ValueError("bootstrap.ici_lowess.frac must be in (0, 1]")
+    if isinstance(delta, bool) or not isinstance(delta, int | float) or delta < 0:
+        raise ValueError("bootstrap.ici_lowess.delta must be >= 0")
+    if isinstance(it, bool) or not isinstance(it, int) or it < 0:
+        raise ValueError("bootstrap.ici_lowess.it must be an integer >= 0")
 
 
 def finite_interval(values: np.ndarray, *, level: float) -> dict[str, Any]:
@@ -420,28 +520,59 @@ def finite_interval(values: np.ndarray, *, level: float) -> dict[str, Any]:
     return {"ci": ci, "dropped": int((~finite).sum())}
 
 
+def _intervals(
+    parts: MeasureParts, names: list[str], counts: np.ndarray, level: float
+) -> dict[str, dict[str, Any]]:
+    ones = np.ones((1, len(parts.patients.patient_id)))
+    return {
+        name: {
+            "estimate": float(CI_MEASURES[name](parts, ones)[0]),
+            **finite_interval(CI_MEASURES[name](parts, counts), level=level),
+        }
+        for name in names
+    }
+
+
+def _nne(ci: Mapping[str, Any]) -> dict[str, Any]:
+    """NNE = 1 / PPV, its interval the inverted PPV bounds."""
+    ppv = ci["patient_ppv"]
+    inverse = [
+        1 / v if v is not None and v > 0 else None
+        for v in (ppv["estimate"], ppv["ci"][1], ppv["ci"][0])
+    ]
+    return {"estimate": inverse[0], "ci": inverse[1:]}
+
+
+def _same_patients(parts: MeasureParts, other: MeasureParts, what: str) -> None:
+    if not np.array_equal(parts.patients.patient_id, other.patients.patient_id):
+        raise ValueError(f"{what} needs the same patients in both runs")
+
+
 def bootstrap_measures(
     parts: MeasureParts,
     settings: Mapping[str, Any],
     *,
     reference: MeasureParts | None = None,
+    secondary: Mapping[str, MeasureParts] | None = None,
+    calibration_points: bool = True,
 ) -> dict[str, Any]:
     """Full-sample estimates and percentile CIs of `settings["measures"]`, NNE from the PPV
     bounds, the point-only measures, and (with `reference`, e.g. B0 on the same patients) the
-    paired differences parts - reference of `settings["paired"]` on the same draws."""
+    paired differences parts - reference of `settings["paired"]` on the same draws.
+
+    `secondary`: other operating points of the same run on the same patients, by name (e.g. the
+    persistence alerts, `sepsis.eval.operating_points`), each `measure_parts` of the run's
+    predictions with its own `alarm`. Each gets the CIs of the listed alarm measures
+    (`ALARM_MEASURES`), NNE and its alarm point estimates, on the same draws as `parts`.
+
+    `calibration_points=False` leaves out ICI / E50 / E90 and the reliability curve (for parts
+    whose score is not a display logit, e.g. a rule reference in M8-2)."""
     settings = validate_bootstrap_settings(settings)
     level = float(settings["level"])
     counts = stratified_counts(
         parts.patients.septic, reps=int(settings["resamples"]), seed=int(settings["seed"])
     )
-    ones = np.ones((1, len(parts.patients.patient_id)))
-    ci = {}
-    for name in settings["measures"]:
-        f = CI_MEASURES[name]
-        ci[name] = {
-            "estimate": float(f(parts, ones)[0]),
-            **finite_interval(f(parts, counts), level=level),
-        }
+    ci = _intervals(parts, list(settings["measures"]), counts, level)
     out: dict[str, Any] = {
         "resamples": int(settings["resamples"]),
         "level": level,
@@ -449,23 +580,17 @@ def bootstrap_measures(
         "ci": ci,
     }
     if "patient_ppv" in ci:
-        ppv = ci["patient_ppv"]
-        inverse = [
-            1 / v if v is not None and v > 0 else None
-            for v in (ppv["estimate"], ppv["ci"][1], ppv["ci"][0])
-        ]
-        out["nne"] = {"estimate": inverse[0], "ci": inverse[1:]}
-    out["point"] = {
-        **parts.point,
-        **lead_time_points(parts),
-        "reliability_curve": reliability_curve(
+        out["nne"] = _nne(ci)
+    out["point"] = {**parts.point, **lead_time_points(parts)}
+    if calibration_points:
+        out["point"].update(ici_points(parts, settings["ici_lowess"]))
+        out["point"]["reliability_curve"] = reliability_curve(
             parts, bins=int(settings["reliability_bins"])
-        ).to_dict("records"),
-    }
+        ).to_dict("records")
     if reference is not None:
-        if not np.array_equal(parts.patients.patient_id, reference.patients.patient_id):
-            raise ValueError("a paired difference needs the same patients in both runs")
+        _same_patients(parts, reference, "a paired difference")
         paired = {}
+        ones = np.ones((1, len(parts.patients.patient_id)))
         for name in settings["paired"]:
             f = CI_MEASURES[name]
             paired[name] = {
@@ -473,4 +598,15 @@ def bootstrap_measures(
                 **finite_interval(f(parts, counts) - f(reference, counts), level=level),
             }
         out["paired"] = paired
+    if secondary:
+        names = [name for name in settings["measures"] if name in ALARM_MEASURES]
+        out["secondary"] = {}
+        for point_name, other in secondary.items():
+            _same_patients(parts, other, f"the operating point {point_name!r}")
+            other_ci = _intervals(other, names, counts, level)
+            entry: dict[str, Any] = {"ci": other_ci}
+            if "patient_ppv" in other_ci:
+                entry["nne"] = _nne(other_ci)
+            entry["point"] = {**other.point, **lead_time_points(other)}
+            out["secondary"][point_name] = entry
     return out
