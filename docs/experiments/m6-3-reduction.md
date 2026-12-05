@@ -61,6 +61,19 @@ At the single-seed points, REDUCE minus interpolated random is, for q 0.25 and q
 
 In B→A random's curve is not monotone: random drop at q 0.5 (0.327) scores above KEEP_ALL (0.314). Dropping labs at random raises B→A utility, so a policy that drops less faces a higher bar there.
 
+## 3a. The utility vs labs-per-patient-day plane (all M6 policies)
+![M6 policies on the utility / test-burden plane](figures/m6-plane.png)
+
+`uv run python -m sepsis.eval.plane configs/plane_m6.yaml` (reads only `experiments/LOG.md`; series in the config). Each panel is one setup with its own y scale, so compare heights within a panel, not across panels. Filled REDUCE / RANDOM_DROP points are 3-seed means at drop share 0.5 with the seed range as a bar; hollow points are single runs (q 0.25 and 0.75), so a gap at those points has no noise estimate. The keep test (§3) is at q 0.5 only. Both reduction lines end at KEEP_ALL (drop share 0). The VoI policy's labs per patient-day count every request, unavailable ones included (ADR-0009; 15–73% of its requests found no value), while the reduction policies only request recorded draws, so VoI and REDUCE at the same x are not the same burden of results seen.
+
+**Does VoI or REDUCE beat AS_RECORDED at equal lab count (issue #48)?** No, except where random drop does too:
+- **A→B, mix→A, mix→B:** no M6 policy reaches AS_RECORDED's utility with fewer labs. The closest point overall is RANDOM_DROP at q 0.25 in mix→A, 0.425 at 10.5 labs against 0.426 at 14.1 (single run); the closest REDUCE point is q 0.25 in mix→B, 0.356 at 6.1 against 0.363 at 9.1 (single run).
+- **B→A:** almost every reduction and VoI point near the top lies above AS_RECORDED (0.314) with fewer labs: RANDOM_DROP at q 0.5 (0.327 at 7.0), q 0.75 (0.319 at 3.5) and q 0.25 (0.316 at 10.5); REDUCE at q 0.25 (0.323 at 10.5) and q 0.5 (0.318–0.319 at 8.5); VoI `r-voi-002` (0.320 at 8.5) and `r-voi-001` (0.319 at 11.5). Random drop is the highest of them, so this is not a sign of a useful policy: in B→A the risk model scores better with some labs hidden. The b2 seed repeats also vary by 0.031 in B→A (b2-001, b2-011, b2-012: 0.314, 0.283, 0.309), larger than any of these gaps.
+
+**The M6 check is therefore not met.** The M6-2 report (§8) called it "partly met" because VoI matched AS_RECORDED at fewer labs in B→A; with random drop scoring higher in the same setup, that match is not evidence for the policy.
+
+The margin used in §3 is the seed spread over the 3 seeds, the project's convention for keep decisions (ADR-0008); it covers the policy refits and random draws, but no patient-level bootstrap was run.
+
 ## 4. What REDUCE drops (q 0.5, 3-seed means)
 Random keeps about 0.50 of every panel. REDUCE's kept share per panel (`draw_kept_share_<P>`):
 
