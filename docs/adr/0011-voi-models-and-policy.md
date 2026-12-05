@@ -49,7 +49,7 @@ M6-2 turns them into a policy that orders a panel or WAITs, replayed through the
    - B → A: likewise on B-dev;
    - mix fold k: only the rows with `outer_fold == k`, because the mix table has 4 rows per patient, one per outer fold whose training side it is in.
 7. **CPU only.** The installed LightGBM wheel (4.7.0, `win_amd64`) refuses `device="gpu"`, PyPI says the CUDA build is not supported on Windows, and building from source was ruled out. The fits take seconds; the slow parts (building the rows, the replay) are pandas work. `device: cpu` is the only accepted value.
-8. **First run: one screening replay at λ = 0** (`r-voi-001` on b2-001), one LOG row. λ = 0 means "order the best eligible panel whose expected gain is above 0". It is the one value that involves no tuning, and it gives the high-utility end of M6-3's curve. It is not a keep decision. M6-3 sweeps λ and freezes one on the training side.
+8. **First run: one screening replay at λ = 0** (`r-voi-001` on b2-001), one LOG row. λ = 0 means "order the best eligible panel whose expected gain is above 0". It is the one value that involves no tuning, and it gives the high-utility end of M6-3's curve. It is not a keep decision. M6-3 sweeps λ and freezes one on the training side. *(Outcome, M6-3: λ was swept, but none was frozen, because no VoI policy met the M6 check; `docs/experiments/m6-3-reduction.md` §3a.)*
 
 ## Consequences
 - **The training states cover only part of replay.** In training, the other six panels are as recorded at every row. In replay, they are whatever the policy ordered. So the inputs drift as the policy orders less than the record. M6-3's replay is the test of whether that matters.

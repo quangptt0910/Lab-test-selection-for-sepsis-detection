@@ -21,7 +21,7 @@ refit_check:
   max_share_off: 0.001 # at most 0.1% of a model's rows may be off
   max_abs_diff: 0.01   # and none by more than this
 
-# Relative cost of one request of each panel. M6-3 sweeps one scale over these, so only the
+# Relative cost of one request of each panel. M6-3 swept one scale (lambda) over these, so only the
 # ratios matter. Not in panels.yaml: that file is in every feature-cache key (ADR-0010 §8).
 costs:
   LACTATE: 1
