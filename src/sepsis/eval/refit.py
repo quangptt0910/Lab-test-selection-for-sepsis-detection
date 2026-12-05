@@ -27,6 +27,8 @@ from sepsis.eval.tables import KEYS, Tables
 from sepsis.risk.base import RiskModel
 
 CROSS_HOSPITAL = ("A_to_B", "B_to_A")
+# A refit reproduces a run when every score is within this of the stored one.
+SCORE_ATOL = 1e-9
 
 
 @dataclass
@@ -209,5 +211,5 @@ def _aligned(refit: Refit, stored: pd.DataFrame) -> tuple[np.ndarray, np.ndarray
 
 def _compare(refit: Refit, stored: pd.DataFrame) -> None:
     scored, mine = _aligned(refit, stored)
-    if not np.allclose(scored, mine, rtol=0, atol=1e-9):
+    if not np.allclose(scored, mine, rtol=0, atol=SCORE_ATOL):
         raise ValueError(f"{refit.setup}: the refit does not reproduce the run's scores")

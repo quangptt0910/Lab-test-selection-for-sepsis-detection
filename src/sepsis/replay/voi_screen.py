@@ -389,7 +389,7 @@ def main(
         "dirty": dirty,
         "date": date.today().isoformat(),
         "command": " ".join([Path(sys.argv[0]).name, *(argv or sys.argv[1:])]),
-        "versions": run_experiment._versions(),
+        "versions": run_experiment.versions(),
         "wall_seconds": round(time.perf_counter() - started, 1),
     }
     (partial / "meta.json").write_text(json.dumps(meta, indent=1, default=str), encoding="utf-8")

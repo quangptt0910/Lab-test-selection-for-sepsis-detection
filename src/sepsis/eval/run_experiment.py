@@ -175,12 +175,78 @@ def append_log_row(log_path: Path, row: str) -> None:
     Path(log_path).write_text(text + newline + row + "\n", encoding="utf-8")
 
 
-def _write_json(path: Path, value: Any) -> None:
+def open_partial(run_dir: Path) -> Path:
+    """A fresh `<id>.partial` folder beside `run_dir` (a stale one from a crash is replaced)."""
+    partial = run_dir.with_name(run_dir.name + ".partial")
+    if partial.exists():
+        shutil.rmtree(partial)  # left by a crashed run of the same id
+    partial.mkdir(parents=True)
+    return partial
+
+
+def resolved_configs(
+    features_config: Mapping[str, Any],
+    settings: TableSettings,
+    grid: Mapping[str, float],
+    limits: Mapping[str, Any],
+    preprocessing: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The configs a run used, as written to `resolved/`."""
+    return {
+        "features.yaml": with_blocks(features_config, list(settings.blocks)),
+        "panels.yaml": settings.panels,
+        "cleaning.yaml": settings.cleaning,
+        "labels.yaml": asdict(settings.labels),
+        "eval_grid.yaml": dict(grid),
+        "red_flags.yaml": limits,
+        "preprocessing.yaml": preprocessing,
+    }
+
+
+def write_resolved(partial: Path, resolved: Mapping[str, Any], feature_columns: list[str]) -> None:
+    """`resolved/<name>` per config and `feature_columns.json`."""
+    (partial / "resolved").mkdir()
+    for name, value in resolved.items():
+        (partial / "resolved" / name).write_text(yaml.safe_dump(value), encoding="utf-8")
+    write_json(partial / "feature_columns.json", feature_columns)
+
+
+def write_setup_results(partial: Path, results: Mapping[str, SetupResult]) -> dict[str, Any]:
+    """Per setup: thresholds, threshold curve, fold statistics and predictions. Returns the
+    scores by LOG key (`A_to_B`, `B_to_A`, `mix_A`, `mix_B`), as written to `scores.json`."""
+    scores = {}
+    for setup, result in results.items():
+        folder = partial / setup
+        folder.mkdir()
+        write_json(folder / "thresholds.json", result.thresholds)
+        result.curves.to_csv(folder / "threshold_curve.csv", index=False)
+        result.folds.to_csv(folder / "folds.csv", index=False)
+        result.predictions.to_parquet(folder / "predictions.parquet", index=False)
+        for name, value in result.scores.items():
+            key = setup if name == "all" else f"{setup}_{name}"
+            scores[key] = asdict(value)
+    write_json(partial / "scores.json", scores)
+    return scores
+
+
+def publish_run(partial: Path, run_dir: Path, log_path: Path, row: str) -> None:
+    """Rename the finished `.partial` folder to `run_dir`, then append the LOG row. If the append
+    fails the folder goes back to `.partial`: an id is in the LOG only when its folder is
+    complete."""
+    partial.rename(run_dir)
+    try:
+        append_log_row(log_path, row)
+    except BaseException:
+        run_dir.rename(partial)
+        raise
+
+
+def write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=1, default=str), encoding="utf-8")
 
 
-def _versions() -> dict[str, str]:
+def versions() -> dict[str, str]:
     packages = ("numpy", "pandas", "lightgbm", "scikit-learn", "pyarrow")
     return {"python": platform.python_version(), **{p: version(p) for p in packages}}
 
@@ -273,39 +339,17 @@ def main(
             )
 
     # 5. Run folder, written as <id>.partial.
-    partial = run_dir.with_name(run_dir.name + ".partial")
-    if partial.exists():
-        shutil.rmtree(partial)  # left by a crashed run of the same id
-    partial.mkdir(parents=True)
+    partial = open_partial(run_dir)
     (partial / "config.yaml").write_text(
         Path(args.config).read_text(encoding="utf-8"), encoding="utf-8"
     )
-    resolved = {
-        "features.yaml": with_blocks(features_config, list(settings.blocks)),
-        "panels.yaml": settings.panels,
-        "cleaning.yaml": settings.cleaning,
-        "labels.yaml": asdict(settings.labels),
-        "eval_grid.yaml": grid,
-        "red_flags.yaml": limits,
-        "preprocessing.yaml": preprocessing,
-    }
-    (partial / "resolved").mkdir()
-    for name, value in resolved.items():
-        (partial / "resolved" / name).write_text(yaml.safe_dump(value), encoding="utf-8")
-    _write_json(partial / "feature_columns.json", tables.feature_columns)
-    scores = {}
-    for setup, result in results.items():
-        folder = partial / setup
-        folder.mkdir()
-        _write_json(folder / "thresholds.json", result.thresholds)
-        result.curves.to_csv(folder / "threshold_curve.csv", index=False)
-        result.folds.to_csv(folder / "folds.csv", index=False)
-        result.predictions.to_parquet(folder / "predictions.parquet", index=False)
-        for name, value in result.scores.items():
-            key = setup if name == "all" else f"{setup}_{name}"
-            scores[key] = asdict(value)
-    _write_json(partial / "scores.json", scores)
-    _write_json(
+    write_resolved(
+        partial,
+        resolved_configs(features_config, settings, grid, limits, preprocessing),
+        tables.feature_columns,
+    )
+    scores = write_setup_results(partial, results)
+    write_json(
         partial / "meta.json",
         {
             "id": cfg["id"],
@@ -318,7 +362,7 @@ def main(
             "cache": dev.cache,
             "setup_jobs": jobs,  # the processes actually used (1: serial)
             "scorer_sha256": scorer_sha256(Path(eval_config["scorer"]["path"])),
-            "versions": _versions(),
+            "versions": versions(),
             "setup_seconds": {s: r.seconds for s, r in results.items()},
             "wall_seconds": round(time.perf_counter() - started, 1),
         },
@@ -334,12 +378,7 @@ def main(
         date=date.today().isoformat(),
         flags=flags,
     )
-    partial.rename(run_dir)
-    try:
-        append_log_row(log_path, row)
-    except BaseException:
-        run_dir.rename(partial)  # an id is in the LOG only when its run folder is complete
-        raise
+    publish_run(partial, run_dir, log_path, row)
 
     print(json.dumps(scores, indent=1))
     for flag in flags:

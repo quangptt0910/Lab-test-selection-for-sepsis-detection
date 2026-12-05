@@ -20,7 +20,7 @@ from sepsis.action.policy import Policy
 from sepsis.data.clean import clean
 from sepsis.eval import run_experiment
 from sepsis.eval.refit import check_against_run, load_run, refit_plan
-from sepsis.eval.runner import plan_setup
+from sepsis.eval.runner import FoldPlan, plan_setup
 from sepsis.eval.scorer import score, score_by_hospital
 from sepsis.features.builder import with_blocks
 from sepsis.replay.clinical import clinical_metrics
@@ -53,17 +53,22 @@ def _dev(run_dir: Path, dev: run_experiment.DevData | None) -> run_experiment.De
 
 
 def replay_models(
-    run_dir: Path, setup: str, *, dev: run_experiment.DevData | None = None
+    run_dir: Path,
+    setup: str,
+    *,
+    dev: run_experiment.DevData | None = None,
+    plans: Sequence[FoldPlan] | None = None,
 ) -> list[ReplayModel]:
     """The refit model of every fold plan of `setup`, checked against the run, with the run's
-    frozen threshold."""
+    frozen threshold. `plans` defaults to the dev plans (`plan_setup`); a final source run passes
+    its own (`sepsis.eval.final_eval.final_plans`: refit on dev, scored on test)."""
     run_dir = Path(run_dir)
     cfg, preprocessing = load_run(run_dir)
     dev = _dev(run_dir, dev)
     entries = json.loads((run_dir / setup / "thresholds.json").read_text(encoding="utf-8"))
     frozen = {_fold(e["outer_fold"]): float(e["threshold"]) for e in entries}
     models = []
-    for plan in plan_setup(dev.split, setup):
+    for plan in plan_setup(dev.split, setup) if plans is None else plans:
         fold = _fold(plan.outer_fold)
         refit = refit_plan(cfg, preprocessing, dev.tables, plan)
         check_against_run(refit, run_dir)  # raises unless it is the run's model

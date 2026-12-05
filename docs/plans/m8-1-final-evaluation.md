@@ -1,0 +1,72 @@
+# Plan: M8-1 final evaluation (issue #66)
+
+Score the frozen system once on A-test and B-test (20% of each hospital, locked since M0). Settled in a design session (three rounds, 2026-12-05) and scope-reviewed against the deadline (about 5 days to the final presentation). About 26 hours of work.
+
+## The frozen system
+| Part | Frozen as |
+|---|---|
+| Risk model | b2-001's config: LightGBM on U1 − U0, core features, panel-draw masking 0.3, seed 0. Kept by the M3-3 keep rule; b2-003 was not seed-repeated and its gain is within the B→A seed spread. |
+| Fit | A→B: all of A-dev. B→A: all of B-dev. mix: one model on all of A-dev + B-dev. |
+| Threshold | Tuned on out-of-fold scores over the stored folds of that training side. Mix gets one threshold for both hospitals (the hospital is never an input, ADR-0002). |
+| Lab policy | AS_RECORDED (the M6 check was not met); NONE as the floor. |
+| Code | One tagged commit, `final-eval-v1`, clean tree; the tag only after the owner's yes. |
+
+## Runs on test (once)
+| Id | What | Purpose |
+|---|---|---|
+| `final-b2-s0` | b2-001 | primary result |
+| `final-b2-s1`, `final-b2-s2` | b2-011, b2-012 configs (seeds 1, 2) | spread only; nothing is chosen from them |
+| `final-b0` | B0 rules (`configs/b0_rules.yaml`) | rule reference; paired CI B2 − B0 |
+| `final-r-none` | NONE replay on `final-b2-s0` | test evidence that labs are worth ordering |
+
+- **AS_RECORDED is not replayed.** With a reveal delay of 1 it predicts exactly like the risk run (M5-2: equal to b2-001 in every setup), so its test utility is `final-b2-s0`'s. Its labs per patient-day are counted directly from the test patients' recorded draws. Lost: onset agreement on test.
+- **REDUCE / RANDOM_DROP are not run on test** (about 12 h for the new mix draw targets, replay and review). The mix→B finding is reported as dev-only, with its test confirmation pre-registered but not run for time.
+- Setups: A-dev → B-test, B-dev → A-test, (A-dev + B-dev) → A-test and B-test, reported separately, never merged. LOG rows carry split `test`.
+
+## Measures
+- From the official scorer: utility (normalized), AUROC, AUPRC, accuracy, F-measure.
+- Sensitivity and specificity at the frozen threshold, per hour and per patient.
+- Prediction time per patient-hour (from the runner's recorded predict seconds), for scalability.
+- Patient-bootstrap 95% percentile CIs, 2000 resamples stratified by septic, per setup, on utility and AUROC; paired CI on B2 − B0. Utility per resample from per-patient parts (a ratio of sums), tested equal to the official scorer on the full sample. The seed spread of the three B2 runs is reported beside the CIs, never mixed in.
+- Septic counts beside every number (B-test: 228 septic patients; A-test: 358).
+- **Fixed now, computed afterwards from saved outputs (M8-2 code):**
+  - calibration on the primary run: Platt map logit P = a + b·score fitted to `SepsisLabel` on training-side out-of-fold scores only, weight-0 hours excluded; calibration-in-the-large, slope, ICI/E50/E90, Brier and scaled Brier, reliability curve;
+  - burden: alarm PPV, number needed to evaluate (first crossing and every crossing), share of patients ever alarmed, re-alarm rate, false alarms per patient-day, lead time.
+  No method changes after test numbers are seen.
+- Every test number is set next to b2-001's dev number for the same setup (descriptive; the dev numbers are optimistic because they chose b2-001).
+
+## Code (test-first, then taster and leakage-reviewer)
+1. `src/sepsis/eval/final_eval.py` + `configs/final_eval.yaml`:
+   - guards: clean tree and HEAD tag `final-eval-v1`; refuse any final id already in the LOG;
+   - before any test patient is loaded: refit A→B and B→A and require dev predictions equal to b2-001's (`refit.check_against_run`, atol 1e-9); this also proves the generic single-plan path that builds the pooled mix model;
+   - pooled mix: the runner's `_plan` on all of A-dev + B-dev (OOF threshold over the 5 stored folds, then one model on all);
+   - train sides from dev, eval sides from test (`final_eval=True`);
+   - saves test predictions, alarms and training-side OOF scores; writes run folders and LOG rows.
+2. `run_policies`: a `final_eval: true` replay flag, allowed only with a final source run (NONE).
+3. Pure functions for sensitivity/specificity, per-hour runtime and the fast bootstrap.
+4. Tests on hand-built tables: the guards; a dev-only caller cannot load test (`final_eval=True` only from these two entry points); bootstrap on the full sample equals the scorer; toy end-to-end run.
+
+## Crash rule
+A crashed run may be rerun unchanged (same tag and config) without looking at partial numbers. A code fix needs a new tag. Both are disclosed in the report.
+
+## Days
+| Day | Work |
+|---|---|
+| 1 | Final-eval code test-first, sensitivity/specificity and runtime; start M8-2 calibration (`sepsis.eval.calibration`) |
+| 2 | M8-2 calibration, burden metrics and bootstrap; NONE replay flag; reviews |
+| 3 | TreeSHAP alarm cards; freeze; owner's yes for the tag; run B0, the three B2 seeds and NONE overnight (about 2–3 h) |
+| 4 | Calibration, burden and CIs on the saved test outputs; demo viewer on dev patients |
+| 5 | M8-3 report and slides |
+
+## Out of scope
+Any tuning after test results; REDUCE on test (stretch only if day 3 ends early); M7; changes to b2-001.
+
+## Decision log
+- Before the session: b2-001 as the risk model; seeds 1–2 for spread; B0 as reference.
+- Round 1: single pooled mix refit; pre-test refit equality check; methods fixed now, computed later from saved outputs; guards; crash rule; bootstrap CIs; ids and the `test` split label.
+- Round 2: one generic plan path proven on A-dev; one mix threshold; replays only on the primary run; tag without waiting for M8-2 demo work; dev-vs-test comparison.
+- Round 3 (after the scope review): REDUCE / RANDOM_DROP on test dropped (round 2's new mix draw targets withdrawn); no AS_RECORDED replay; lighter guards; fast exact bootstrap; AUPRC, sensitivity/specificity and per-hour runtime added; the day order above.
+- After the code review (owner, 2026-12-05):
+  - Extra guards: untracked code or configs refused; each final config must equal its reference run's stored config (b2-001, b2-011, b2-012, b0-001) and the threshold grid b2-001's; the single-plan path must reproduce b2-001's A→B threshold.
+  - Per-patient detection: a septic patient is detected when its first alarm with dt ≥ −12 has dt ≤ 3 (the scorer's window, as `lead_detected_share`). On b2-001 dev predictions this gives 0.665 / 0.899 / 0.828 / 0.757 (A→B / B→A / mix→A / mix→B) against 0.690 / 0.918 / 0.850 / 0.777 for "any alarm during the stay"; the gap is patients alarmed only more than 12 h before onset, which the scorer does not reward. The window definition is primary; the any-alarm share is reported beside it under its own name.
+  - CIs (same 2000 resamples): utility, AUROC, AUPRC, patient sensitivity (detected share), patient specificity, patient-level PPV (detected septic ÷ every alarmed patient, so septic patients alarmed only outside dt −12…+3 count as alarmed but not caught; changed after the round-2 leakage review, which found the first form inflated PPV; NNE = 1/PPV from its bounds), false-alarm hours per non-septic patient-day, calibration intercept, slope, Brier and scaled Brier; paired B2 − B0 for utility, AUROC, AUPRC and sensitivity. Point estimates only: median lead time (p25–p75), per-hour sensitivity/specificity, ICI/E50/E90 and the reliability curve, labs per patient-day, runtime, the any-alarm share. The Platt map is fitted once on training-side OOF scores and never refitted per resample.

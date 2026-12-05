@@ -30,7 +30,7 @@ from sepsis.data.splits import cross_hospital, mix_folds
 from sepsis.eval.experiment_config import TARGET_COLUMN
 from sepsis.eval.scorer import Scores, apply_threshold, score, score_by_hospital
 from sepsis.eval.tables import KEYS, Tables
-from sepsis.eval.threshold import SETUPS, tune_threshold
+from sepsis.eval.threshold import SETUPS, ThresholdResult, tune_threshold
 from sepsis.risk.base import RiskModel
 
 # LOG columns, in order: (setup, hospital scored). None: the setup's single score.
@@ -75,14 +75,16 @@ def plan_setup(split: pd.DataFrame, setup: str) -> list[FoldPlan]:
         folds = mix_folds(split)
         outer = sorted(set(folds["fold"]))
         return [
-            _plan(setup, folds[folds["fold"] != k], scored=_ids(folds[folds["fold"] == k]), k=k)
+            plan(setup, folds[folds["fold"] != k], scored=_ids(folds[folds["fold"] == k]), k=k)
             for k in outer
         ]
     train_side, eval_side = cross_hospital(split, train=setup[0])
-    return [_plan(setup, train_side, scored=_ids(eval_side), k=None)]
+    return [plan(setup, train_side, scored=_ids(eval_side), k=None)]
 
 
-def _plan(setup: str, training: pd.DataFrame, scored: tuple[str, ...], k: int | None) -> FoldPlan:
+def plan(setup: str, training: pd.DataFrame, scored: tuple[str, ...], k: int | None) -> FoldPlan:
+    """One fold plan: inner CV over the stored folds of `training`, then a refit on all of
+    `training` that scores `scored`. Also the final evaluation's single plan per setup."""
     inner = tuple(
         (int(f), _ids(training[training["fold"] != f]), _ids(training[training["fold"] == f]))
         for f in sorted(set(training["fold"]))
@@ -130,12 +132,18 @@ def run_setup(
     target: str,
     grid: Mapping[str, float],
     score_jobs: int = 1,
+    plans: Sequence[FoldPlan] | None = None,
+    tune: Callable[..., ThresholdResult] | None = None,
 ) -> SetupResult:
     """Fit, tune and score one setup.
 
     `labels` are the patient-hour rows (`patient_id, hour, hospital, SepsisLabel`) aligned with
     the tables. `new_model()` returns a fresh, unfitted model. `grid` is `threshold.grid` from
     configs/eval.yaml. `score_jobs` > 1 scores mix's hospitals in parallel processes.
+
+    `plans` (default `plan_setup(split, setup)`) and `tune` (default `tune_threshold`, same
+    signature) exist for the final evaluation (`sepsis.eval.final_eval`), which scores the test
+    part with plans of its own and tunes its pooled mix threshold with `tune_pooled_threshold`.
     """
     _check_aligned(tables, labels)
     start = time.perf_counter()
@@ -165,14 +173,15 @@ def run_setup(
         return tables.targets.loc[predict_rows, KEYS].assign(score=scores).reset_index(drop=True)
 
     thresholds, curves, predictions, fold_rows, scored_parts = [], [], [], [], []
-    for plan in plan_setup(split, setup):
+    tune = tune_threshold if tune is None else tune
+    for plan in plan_setup(split, setup) if plans is None else plans:
         oof_parts = []
         for fold, fit_ids, oof_ids in plan.inner:
             row = {"outer_fold": plan.outer_fold, "inner_fold": fold, "kind": "oof"}
             oof_parts.append(fit_predict(fit_ids, oof_ids, row).assign(inner_fold=fold))
             fold_rows.append(row)
         oof = pd.concat(oof_parts, ignore_index=True)
-        tuned = tune_threshold(
+        tuned = tune(
             labels[rows(_ids(oof.drop_duplicates("patient_id")))],
             oof[[*KEYS, "score"]],
             split,
@@ -269,8 +278,10 @@ def log_row(
     sha: str,
     date: str,
     flags: Sequence[str],
+    eval_part: str = "dev",
 ) -> str:
-    """One `experiments/LOG.md` row (header in that file); `flags` from `red_flags`."""
+    """One `experiments/LOG.md` row (header in that file); `flags` from `red_flags`. `eval_part`
+    is the LOG's `eval` cell: `dev`, or `test` for the final evaluation only."""
     s = four_scores(results)
     run = [v for v in s.values() if v is not None]
     utilities = [("—" if v is None else f"{v.utility:.3f}") for v in s.values()]
@@ -281,5 +292,5 @@ def log_row(
     note = [cfg["note"]] if cfg["note"] else []
     note += [PARTIAL_NOTE] if partial else []
     note += list(flags)
-    cells = [cfg["id"], date, sha, config_path, "dev", *utilities, auroc, "—", "; ".join(note)]
+    cells = [cfg["id"], date, sha, config_path, eval_part, *utilities, auroc, "—", "; ".join(note)]
     return "| " + " | ".join(_cell(c) for c in cells) + " |"

@@ -28,6 +28,14 @@ training draws (unclipped), recorded in `voi_check.json` with the share of train
 strict rule drops at λ. KEEP_ALL is part of the hard check: it must predict exactly like the
 source run and every one of its requests must reveal something. And for all three, every revealed
 value must be a requested draw at its own row (`draw_reveal_check`): a dropped draw stays hidden.
+
+The final flag (M8-1, `final_eval: true`): the one other entry point that unlocks the test parts
+(with `sepsis.eval.final_eval`). Allowed only for NONE, with `final-` ids, on a final source run
+(its meta.json says eval `test`, its id starts with `final-`) made under a tag HEAD still carries,
+on a clean tree with every config and source file tracked (`--allow-dirty` does not apply). The
+source run's models are refit on dev exactly as the final run fitted them (`final_plans`, checked
+against its stored test predictions); test patients are loaded only to be replayed and scored.
+A final source run is never replayed without the flag.
 """
 
 from __future__ import annotations
@@ -50,7 +58,19 @@ from sepsis.action.baselines import AllPolicy, NonePolicy
 from sepsis.action.policy import Policy
 from sepsis.action.voi import VoiPolicy
 from sepsis.config import EVAL_CONFIG, load_yaml
+from sepsis.data.splits import load_patient_hours, load_project_split
 from sepsis.eval import run_experiment
+from sepsis.eval.final_eval import (
+    EVAL_PART,
+    ID_PREFIX,
+    TagCheck,
+    UntrackedCheck,
+    final_plans,
+    head_tags,
+    refuse_partial,
+    untracked_files,
+    with_test,
+)
 from sepsis.eval.refit import load_run
 from sepsis.eval.run_experiment import (
     LOG_PATH,
@@ -91,6 +111,8 @@ POLICIES: dict[str, Callable[[Mapping[str, Any]], Policy]] = {
     "KEEP_ALL": lambda panels: KeepAllPolicy(panels),
 }
 CONFIG_KEYS = {"source_run", "policies", "note"}
+FINAL_KEY = "final_eval"  # optional: replay a final source run on the test parts (M8-1)
+FINAL_POLICIES = ("NONE",)
 VOI = "VOI"  # fitted per setup and fold, so not a POLICIES factory
 VOI_KEYS = {"targets_config", "policy_config"}  # plus exactly one of LAMBDA_KEYS
 LAMBDA_KEYS = ("lambda", "lambda_quantile")
@@ -116,6 +138,9 @@ def check_replay_config(cfg: Any, path: Path) -> dict[str, Any]:
     voi = VOI in names
     reduce = bool({REDUCE, RANDOM_DROP} & names)
     wanted = CONFIG_KEYS | ({"voi"} if voi else set()) | ({"reduce"} if reduce else set())
+    wanted |= {FINAL_KEY} & set(cfg)
+    if FINAL_KEY in cfg and not isinstance(cfg[FINAL_KEY], bool):
+        raise ValueError(f"{path}: {FINAL_KEY} must be true or false")
     if set(cfg) != wanted:
         raise ValueError(
             f"{path}: the replay config needs exactly the keys {sorted(wanted)} "
@@ -292,8 +317,10 @@ def replay_log_row(
     scores: Mapping[str, Mapping[str, Any]],
     note: str,
     source_run: str,
+    eval_part: str = "dev",
 ) -> str:
-    """One `experiments/LOG.md` row for one policy's replay (the header in that file)."""
+    """One `experiments/LOG.md` row for one policy's replay (the header in that file). `eval_part`
+    is `test` for the final flag only."""
     found = [scores.get(key) for key in SCORE_KEYS]
     utilities = [_fmt(None if v is None else v["utility"], ".3f") for v in found]
     run = [v for v in found if v is not None]
@@ -317,7 +344,7 @@ def replay_log_row(
         f"labs/pt-day {per_setup}",
         f"unavailable rate {unavailable}",
     ]
-    cells = [run_id, date, sha, config_path, "dev", *utilities, auroc, burden, "; ".join(parts)]
+    cells = [run_id, date, sha, config_path, eval_part, *utilities, auroc, burden, "; ".join(parts)]
     return "| " + " | ".join(_cell(c) for c in cells) + " |"
 
 
@@ -449,8 +476,87 @@ def reduce_policy_factory(
     return build
 
 
+def check_final_replay(
+    cfg: Mapping[str, Any],
+    source_dir: Path,
+    config_path: Path,
+    *,
+    dirty: bool,
+    tag_check: TagCheck,
+    untracked_check: UntrackedCheck,
+) -> str | None:
+    """Refuse a replay that must not touch the test parts. Returns the source run's tag for a
+    final replay, None for a dev replay (whose source must not be a final run)."""
+    meta_path = source_dir / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    final_source = meta.get("eval") == EVAL_PART
+    if not cfg.get(FINAL_KEY):
+        if final_source:
+            raise RunRefusedError(
+                f"{source_dir.name} is a final run; replaying it needs {FINAL_KEY}: true"
+            )
+        return None
+    if not (final_source and source_dir.name.startswith(ID_PREFIX)):
+        raise RunRefusedError(
+            f"{FINAL_KEY} needs a final source run (eval {EVAL_PART!r}, id {ID_PREFIX}...); "
+            f"{source_dir.name} is not one"
+        )
+    others = sorted(set(cfg["policies"]) - set(FINAL_POLICIES))
+    if others:
+        raise RunRefusedError(f"a final replay runs only {list(FINAL_POLICIES)}, not {others}")
+    bad_ids = sorted(str(i) for i in cfg["policies"].values() if not str(i).startswith(ID_PREFIX))
+    if bad_ids:
+        raise RunRefusedError(f"final replay ids must start with {ID_PREFIX!r}: {bad_ids}")
+    if dirty:
+        raise RunRefusedError("the git tree is dirty; a final replay runs on a clean tree")
+    tag = str(meta.get("tag"))
+    if tag not in tag_check():
+        raise RunRefusedError(f"HEAD does not carry the source run's tag {tag!r}")
+    untracked = untracked_check([config_path])
+    if untracked:
+        raise RunRefusedError(
+            f"untracked files {untracked}: every config and source file must be in the tagged "
+            "commit"
+        )
+    return tag
+
+
+def load_final_replay_data(
+    source_cfg: Mapping[str, Any],
+) -> tuple[run_experiment.DevData, dict[str, list[Any]]]:
+    """The final replay's data: the dev tables (training side, dev only) plus the test patients'
+    tables and hours, unlocked here, and the final plans per setup (refit on dev, scored on
+    test). Raises if a plan would refit on a non-dev patient."""
+    split = load_project_split(part="all", final_eval=True)
+    test_ids = split.loc[split["split"] == "test", "patient_id"]
+    test_hours = load_patient_hours(["A", "B"], test_ids, final_eval=True)
+    test_hours = test_hours.sort_values(KEYS, kind="stable").reset_index(drop=True)
+    dev = run_experiment.load_dev_tables(source_cfg)
+    tables, _ = with_test(dev, test_hours)
+    combined = run_experiment.DevData(
+        tables=tables,
+        hours=pd.concat([dev.hours, test_hours], ignore_index=True),
+        split=split,
+        cache=dev.cache,
+        cache_dir=dev.cache_dir,
+        settings=dev.settings,
+    )
+    dev_ids = set(split.loc[split["split"] == "dev", "patient_id"])
+    plans = {}
+    for setup in source_cfg["split"]["setups"]:
+        plans[setup] = final_plans(split, setup)
+        if any(not set(p.refit) <= dev_ids for p in plans[setup]):
+            raise ValueError(f"{setup}: a final replay model would be fitted outside the dev part")
+    return combined, plans
+
+
 def main(
-    argv: list[str] | None = None, *, root: Path = Path("."), git_check: GitCheck = git_state
+    argv: list[str] | None = None,
+    *,
+    root: Path = Path("."),
+    git_check: GitCheck = git_state,
+    tag_check: TagCheck = head_tags,
+    untracked_check: UntrackedCheck = untracked_files,
 ) -> int:
     """Replay, score, check and log. The keyword arguments exist for tests only."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -489,19 +595,34 @@ def main(
     for run_id in ids.values():
         if (root / RUNS_DIR / run_id).exists():
             raise RunRefusedError(f"{root / RUNS_DIR / run_id} exists; never overwritten")
+        if cfg.get(FINAL_KEY):
+            refuse_partial(root / RUNS_DIR / run_id)
     source_dir = root / RUNS_DIR / str(cfg["source_run"])
     if not source_dir.is_dir():
         raise RunRefusedError(f"source run {source_dir} not found")
     if str(cfg["source_run"]) not in logged_ids(log_path):
         raise RunRefusedError(f"source run {cfg['source_run']!r} is not in {log_path}")
     sha, dirty = git_check()
+    tag = check_final_replay(
+        cfg,
+        source_dir,
+        Path(args.config),
+        dirty=dirty,
+        tag_check=tag_check,
+        untracked_check=untracked_check,
+    )
+    final = tag is not None
     if dirty and not args.allow_dirty:
         raise RunRefusedError("the git tree is dirty; commit first or pass --allow-dirty")
     sha = f"{sha}-dirty" if dirty else sha
 
-    # 2. Dev patients and the source run's models, refitted once per setup.
+    # 2. Dev patients (plus the test parts for a final replay) and the source run's models,
+    #    refitted once per setup.
     source_cfg, _ = load_run(source_dir)
-    dev = run_experiment.load_dev_tables(source_cfg)
+    if final:
+        dev, final_plans_by_setup = load_final_replay_data(source_cfg)
+    else:
+        dev = run_experiment.load_dev_tables(source_cfg)
     panels = dev.settings.panels
     voi_inputs = reduce_inputs = None
     voi_checks: list[dict[str, Any]] = []
@@ -514,7 +635,9 @@ def main(
     seconds: dict[str, float] = dict.fromkeys(ids, 0.0)
     for setup in source_cfg["split"]["setups"]:
         print(f"[replay] {setup}: refitting the source run's models ...", flush=True)
-        models = replay_models(source_dir, setup, dev=dev)
+        models = replay_models(
+            source_dir, setup, dev=dev, plans=final_plans_by_setup[setup] if final else None
+        )
         for name in ids:
             print(f"[replay] {setup}: {name} ...", flush=True)
             t0 = time.perf_counter()
@@ -584,12 +707,14 @@ def main(
                 "id": run_id,
                 "policy": name,
                 "source_run": cfg["source_run"],
+                "eval": EVAL_PART if final else "dev",
+                **({"tag": tag} if final else {}),
                 "sha": sha,
                 "dirty": dirty,
                 "date": today,
                 "command": " ".join([Path(sys.argv[0]).name, *(argv or sys.argv[1:])]),
                 "scorer_sha256": scorer_sha256(Path(eval_config["scorer"]["path"])),
-                "versions": run_experiment._versions(),
+                "versions": run_experiment.versions(),
                 "replay_seconds": round(seconds[name], 1),
                 **({"voi": dict(cfg["voi"])} if name == VOI else {}),
                 **({"reduce": dict(cfg["reduce"])} if name in (REDUCE, RANDOM_DROP) else {}),
@@ -620,6 +745,7 @@ def main(
             scores=scores[name],
             note=cfg["note"],
             source_run=str(cfg["source_run"]),
+            eval_part=EVAL_PART if final else "dev",
         )
         for name, run_id in ids.items()
     }

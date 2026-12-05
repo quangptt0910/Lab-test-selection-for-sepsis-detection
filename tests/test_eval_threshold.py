@@ -7,8 +7,10 @@ from sepsis.eval.scorer import apply_threshold, score
 from sepsis.eval.threshold import (
     ThresholdLeakError,
     best_threshold,
+    pooled_training_side,
     threshold_grid,
     training_side_patients,
+    tune_pooled_threshold,
     tune_threshold,
 )
 
@@ -142,3 +144,40 @@ def test_tuning_refuses_empty_or_misaligned_predictions() -> None:
     non_septic = hours(["A_n"])
     with pytest.raises(ValueError, match="septic"):
         tune_threshold(non_septic, _scores(non_septic), split_table(), "A_to_B", grid=GRID)
+
+
+# --- Pooled mix (final evaluation, M8-1) ----------------------------------------------------------
+
+
+def test_the_pooled_mix_training_side_is_every_dev_patient() -> None:
+    assert pooled_training_side(split_table()) == {"A_s", "A_n", "B_s", "B_n"}
+
+
+def test_pooled_tuning_matches_the_official_score_on_all_dev_patients() -> None:
+    table = hours()  # every dev patient, both hospitals
+    noisy = table[["patient_id", "hour"]].assign(
+        score=np.random.default_rng(5).normal(size=len(table))
+    )
+    result = tune_pooled_threshold(table, noisy, split_table(), "mix", grid=GRID)
+    for threshold, utility in result.curve.itertuples(index=False):
+        official = score(table, apply_threshold(noisy, threshold)).utility
+        assert utility == pytest.approx(official, abs=1e-9)
+    assert result.utility == result.curve["utility"].max()
+
+
+def test_pooled_tuning_refuses_a_test_patient_and_other_setups() -> None:
+    table = hours(["A_s", "A_n", "B_s", "B_n", "A_t"])
+    with pytest.raises(ThresholdLeakError):
+        tune_pooled_threshold(table, _scores(table), split_table(), "mix", grid=GRID)
+    dev = hours()
+    with pytest.raises(ValueError, match="mix"):
+        tune_pooled_threshold(dev, _scores(dev), split_table(), "A_to_B", grid=GRID)
+    with pytest.raises(ValueError, match="outer_fold"):
+        tune_pooled_threshold(dev, _scores(dev), split_table(), "mix", outer_fold=0, grid=GRID)
+
+
+def test_pooled_tuning_refuses_a_malformed_split_table() -> None:
+    split = split_table()
+    forged = pd.concat([split, split[split["patient_id"] == "A_t"].assign(split="dev", fold=0)])
+    with pytest.raises(ValueError, match="more than once"):
+        pooled_training_side(forged)

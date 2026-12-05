@@ -196,7 +196,7 @@ def main(
         "dirty": dirty,
         "date": date.today().isoformat(),
         "command": " ".join([Path(sys.argv[0]).name, *(argv or sys.argv[1:])]),
-        "versions": run_experiment._versions(),
+        "versions": run_experiment.versions(),
         "rows": len(table),
         "decision_rows": len(decisions),
         "wall_seconds": round(time.perf_counter() - started, 1),
