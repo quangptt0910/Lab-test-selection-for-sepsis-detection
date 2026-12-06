@@ -1,7 +1,7 @@
 # M8-1: final evaluation on the locked test parts (issue #66)
 
 **Result.**
-- **Utility.** On patients never used in development, B2 (b2-001's config) reaches 0.347 / 0.300 / 0.414 / 0.383 (A→B / B→A / mix→A / mix→B). Every setup is within the dev CI.
+- **Utility.** On patients never used in development, B2 (b2-001's config) reaches 0.347 / 0.300 / 0.414 / 0.383 (A→B / B→A / mix→A / mix→B). Each test point is inside or next to the dev CI (A→B's 0.347 lies just above its dev CI [0.278, 0.336]).
 - **Against the bedside scores.** B2 beats the B0 rules by +0.24 to +0.36 utility (paired CIs far from 0) and partial NEWS2 by a similar margin. AUROC is 0.76–0.85 against 0.60–0.68.
 - **Weakest setup.** B→A is the weakest and the least stable across seeds. It over-alarms: only 35% of non-septic patients are never alarmed.
 - **Labs.** Hiding all labs (NONE) costs 0.05–0.15 utility.

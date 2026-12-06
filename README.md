@@ -1,12 +1,14 @@
 # Sepsis decision support (PhysioNet/CinC 2019)
 
-Hourly ICU decision-support prototype: a risk model, an action model (which lab panel to order next, or WAIT) and a guideline layer. See `CONTEXT.md` for the vocabulary and `docs/` for decisions and workflow.
+Hourly ICU decision-support prototype: a risk model and an action model (which lab panel to order next, or WAIT), validated by replaying patient records with labs hidden until requested. A guideline layer (Surviving Sepsis Campaign rules) was planned (M7) but is not built. See `CONTEXT.md` for the vocabulary and `docs/` for decisions and workflow.
+
+Results: the final report is `docs/report/final-report.md`; the one-time test evaluation is `docs/experiments/m8-1-final-evaluation.md` (tag `final-eval-v1`).
 
 ## Requirements
 - Python 3.11 or newer (3.13 works)
 - Dependencies are declared in `pyproject.toml`:
-  - runtime: numpy, pandas, pyarrow, lightgbm, scikit-learn, pyyaml
-  - dev: pytest, ruff
+  - runtime: numpy, pandas, pyarrow, lightgbm, scikit-learn, scipy, pyyaml, statsmodels, joblib
+  - dev: pytest, ruff, matplotlib (figures)
   - optional `signatures`: iisignature (only for the B3 baseline; needs a C++ compiler on Windows)
 
 ## Install
@@ -22,7 +24,7 @@ This creates `.venv/`. In VS Code, run **Python: Select Interpreter** and pick `
 conda create -n sepsis python=3.13 -y
 conda activate sepsis
 pip install -e .             # installs the sepsis package and runtime dependencies
-pip install pytest ruff      # dev tools
+pip install pytest ruff matplotlib   # dev tools and figures
 ```
 `pip install -e .` is required: the code lives in `src/sepsis`, so `import sepsis` fails without it.
 
@@ -79,6 +81,43 @@ Paths are in `configs/data.yaml`, split settings in `configs/protocol.yaml`, cle
    python -m sepsis.labels.build_voi_features configs/voi.yaml
    python -m sepsis.replay.run_policies configs/replay_voi.yaml
    ```
+
+The steps below came later. Every command that trains, replays or scores reads `data/training_set{A,B}` (through the cache of step 1), so none of them runs from a fresh clone without the data. Each run writes `experiments/runs/<id>/` (gitignored) and, unless noted, appends one row to `experiments/LOG.md`.
+
+9. Run a risk-model experiment (B0–B3) under all three setups on dev (ADR-0008). The `run-experiment` skill wraps it:
+   ```bash
+   python -m sepsis.eval.run_experiment configs/b2_lightgbm.yaml
+   ```
+10. Keep or drop a change over seed repeats (reads run folders; no LOG row):
+    ```bash
+    python -m sepsis.eval.compare --reference b2-001 b2-011 b2-012 --candidate b3-001 b3-011 b3-012
+    ```
+11. Screen the VoI models without replay (TOC/AUTOC with CIs; no LOG row):
+    ```bash
+    python -m sepsis.replay.voi_screen configs/voi_screen.yaml
+    ```
+12. Reduction policies (M6-3, ADR-0012): build the draw targets and inputs once, then replay REDUCE and RANDOM_DROP per config (`replay_red_001` … `replay_red_005`):
+    ```bash
+    python -m sepsis.labels.build_voi configs/voi_draws.yaml
+    python -m sepsis.labels.build_voi_features configs/voi_draws.yaml
+    python -m sepsis.replay.run_policies configs/replay_red_001.yaml
+    ```
+13. Draw the utility plane from LOG rows (no LOG row):
+    ```bash
+    python -m sepsis.eval.plane configs/plane_m6.yaml
+    ```
+14. Calibration, alarm burden and explanations on dev (M8-2; no LOG row). The first prints the 3-of-5 alert operating point of finished runs and writes nothing:
+    ```bash
+    python -m sepsis.eval.operating_points b2-001
+    python -m sepsis.eval.m82 configs/m82_dev.yaml
+    ```
+15. Final evaluation on the test parts (M8-1, done once). It refuses to run unless `HEAD` carries the tag in `configs/final_eval.yaml` and the tree is clean (`experiments/LOG.md` excepted). `--runs` resumes named runs after a crash. Then the NONE replay on test and the analysis (`experiments/runs/final-report/`, no LOG row):
+    ```bash
+    python -m sepsis.eval.final_eval configs/final_eval.yaml        # [--runs final-news ...]
+    python -m sepsis.replay.run_policies configs/replay_final_none.yaml
+    python -m sepsis.eval.final_report configs/final_eval.yaml
+    ```
+    On Windows set `PYTHONIOENCODING=utf-8` first: the console's cp1252 code page cannot print "→".
 
 ## Test and lint
 Run these after every change:
