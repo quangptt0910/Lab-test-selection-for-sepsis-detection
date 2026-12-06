@@ -33,3 +33,6 @@ uv.lock
 /docs/Report_on_risk_models.pdf
 
 /figures/
+
+# NiceGUI UI state (the demo app)
+.nicegui/

@@ -1,0 +1,39 @@
+# Bedside demo (NiceGUI): precomputed replays of a few dev patients. Read by sepsis.demo.export.
+#
+#   uv run python -m sepsis.demo.export configs/demo.yaml            # -> <output_dir>/<name>/
+#   uv run --extra demo python -m sepsis.demo.app data/demo/<name>   # the app reads only that folder
+#
+# A presentation aid, not an experiment: no LOG row, no keep decision. The folder holds patient
+# data (under data/, gitignored); beds replace the real ids (they name the hospital).
+
+name: b2-001-B_to_A
+output_dir: data/demo
+source_run: b2-001     # experiments/runs/<source_run>/: the risk model is refitted and checked
+setup: B_to_A          # one model trained on B-dev scores A-dev patients (where VoI did best)
+seed: 0                # the patient pick and the bed order
+
+patients:              # picked among the setup's scored patients (dev only, ADR-0004)
+  septic: 4
+  non_septic: 4
+  min_hours: 24        # rows in the record
+  min_onset_hour: 12   # t_sepsis (onset row) at least this, so the early-warning window is visible
+
+voi:                   # the "Model" suggestions: the VoI policy of arm 006, fitted on B-dev only
+  targets_config: configs/voi.yaml
+  policy_config: configs/voi_policy_006.yaml
+  lambda: 0.0          # price of one order in utility points (r-voi-002's lambda)
+
+risk_bands:            # display only; provenance: project_assumption
+  medium_margin: 0.02  # MEDIUM when score > threshold - medium_margin; HIGH is the alarm itself
+  bar_half_range: 0.1  # the 0-100 risk bar: 50 at the threshold, 0 / 100 at threshold -/+ this
+
+trend:                 # the ward's trend arrow; display only, project_assumption
+  rows: 3              # compare with the score this many rows earlier
+  min_change: 0.01     # smaller changes show as flat
+
+reasons:
+  top_k: 3             # "why is risk high": the largest positive LightGBM contributions
+
+app:
+  seconds_per_hour: 1.5  # play speed at 1x
+provenance: project_assumption

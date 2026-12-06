@@ -21,6 +21,7 @@ Domain vocabulary: @CONTEXT.md · Decisions: `docs/adr/` · How we work: `docs/W
 - Build the VoI training targets: `uv run python -m sepsis.labels.build_voi configs/voi.yaml` (out-of-fold, training side only; ADR-0010).
 - VoI policy: `uv run python -m sepsis.labels.build_voi_features configs/voi.yaml` (model inputs), then `uv run python -m sepsis.replay.run_policies configs/replay_voi.yaml` (fits per fold, replays, logs; ADR-0011).
 - Screen the VoI models without replay: `uv run python -m sepsis.replay.voi_screen configs/voi_screen.yaml` (TOC/AUTOC with patient-bootstrap CIs, cross-panel check; no LOG row).
+- Bedside demo (presentation only, no LOG row): `uv run python -m sepsis.demo.export configs/demo.yaml` (precomputed replays into `data/demo/<name>/`), then `uv sync --extra demo` and `uv run --extra demo python -m sepsis.demo.app data/demo/<name>` (http://localhost:8080; reads only that folder).
 - Keep or drop a change: the `compare-runs` skill (`uv run python -m sepsis.eval.compare --reference <ids> --candidate <ids>`), over seed repeats. Numbers in experiment reports come from its output.
 
 ## Layout
