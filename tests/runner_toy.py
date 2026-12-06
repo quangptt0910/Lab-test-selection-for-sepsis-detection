@@ -17,7 +17,11 @@ from sepsis.data.build_cache import save_cache
 from sepsis.data.splits import fingerprint, write_split
 
 GRID = {"quantile_min": 0.0, "quantile_max": 1.0, "n_points": 5}
-LOG_HEADER = Path("experiments/LOG.md").read_text(encoding="utf-8")
+_LOG_LINES = Path("experiments/LOG.md").read_text(encoding="utf-8").splitlines(keepends=True)
+# the header and the table's separator line only: real rows (e.g. final-*) would refuse toy ids
+LOG_HEADER = "".join(
+    _LOG_LINES[: next(i for i, s in enumerate(_LOG_LINES) if s.startswith("|---")) + 1]
+)
 RED_FLAGS = yaml.safe_load(Path("configs/protocol.yaml").read_text(encoding="utf-8"))["red_flags"]
 
 

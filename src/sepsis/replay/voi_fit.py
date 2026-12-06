@@ -11,6 +11,7 @@ lives outside `sepsis.action`, which receives only the fitted models.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -274,6 +275,74 @@ def train_drop_share(
         raise ValueError(f"voi must be aligned with non-empty rows: {voi.shape} vs {len(rows)}")
     per_cost = voi / rows["panel"].map(costs).to_numpy(dtype=float)
     return float(np.mean(~(per_cost > lam)))
+
+
+def delta_for_skip_share(distances: np.ndarray, q: float) -> float:
+    """The band of BAND_SKIP for one fit (M9-1, ADR-0014): the (1 - q)-quantile of the training
+    side's distances |score - threshold| at its draw rows, so about a share q lies outside it.
+
+    The sibling of `lambda_for_drop_share` in the other direction: REDUCE drops what is at or
+    below its λ, BAND_SKIP skips what is strictly above its δ, so ties at δ are kept and the
+    training skip share is at most q (`band_train_skip_share`). A NaN distance is skipped.
+    q = 0 gives an infinite band (keep every draw, like KEEP_ALL)."""
+    if isinstance(q, bool) or not isinstance(q, int | float) or not 0 <= q < 1:
+        raise ValueError(f"the skip share must be in [0, 1), got {q!r}")
+    d = np.asarray(distances, dtype=float)
+    d = d[np.isfinite(d)]
+    if not d.size:
+        raise ValueError("no finite distance at any training draw row; δ cannot be set")
+    if q == 0:
+        return math.inf
+    return float(np.quantile(d, 1 - q))
+
+
+def band_train_skip_share(distances: np.ndarray, delta: float) -> float:
+    """The share of the fit's training draw rows BAND_SKIP skips at `delta`: distance > delta,
+    strictly (NaN distances left out). At most the q that set δ; below it with ties at δ."""
+    d = np.asarray(distances, dtype=float)
+    d = d[np.isfinite(d)]
+    if not d.size:
+        raise ValueError("no finite distance at any training draw row")
+    return float(np.mean(d > delta))
+
+
+def band_training_distances(
+    predictions: pd.DataFrame,
+    draw_rows: Collection[tuple[str, int]],
+    threshold: float,
+    *,
+    outer_fold: int | None,
+    trained_ids: Collection[str],
+) -> np.ndarray:
+    """|score - threshold| at the training side's draw rows of one fit (M9-1, ADR-0014).
+
+    `predictions`: a source run's stored `<setup>/predictions.parquet` (`kind` oof | scored).
+    Only its out-of-fold rows are read, and for mix only those of `outer_fold` (that outer fold's
+    inner CV over its training side); a cross-hospital setup has no outer fold. `draw_rows`:
+    `(patient_id, hour)` with a draw of any panel; only those of `trained_ids` (the fit's
+    training side) count. Every out-of-fold patient must be in `trained_ids` and every training
+    draw row needs an out-of-fold score, else it refuses."""
+    oof = predictions[predictions["kind"] == "oof"]
+    if outer_fold is not None:
+        oof = oof[oof["outer_fold"].astype(float) == float(outer_fold)]
+    trained = set(trained_ids)
+    strangers = sorted(set(oof["patient_id"]) - trained)
+    if strangers:
+        raise ValueError(f"out-of-fold rows outside the fit's training side: {strangers[:3]}")
+    if oof.duplicated(["patient_id", "hour"]).any():
+        raise ValueError("more than one out-of-fold score per patient-hour")
+    score = dict(
+        zip(
+            zip(oof["patient_id"], oof["hour"].astype(int), strict=True),
+            oof["score"].astype(float),
+            strict=True,
+        )
+    )
+    mine = sorted((pid, int(hour)) for pid, hour in draw_rows if pid in trained)
+    missing = [key for key in mine if key not in score]
+    if missing:
+        raise ValueError(f"no out-of-fold score at training draw rows {missing[:3]}")
+    return np.abs(np.array([score[key] for key in mine], dtype=float) - float(threshold))
 
 
 def learnability(

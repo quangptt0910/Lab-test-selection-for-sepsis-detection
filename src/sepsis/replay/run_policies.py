@@ -29,6 +29,14 @@ strict rule drops at λ. KEEP_ALL is part of the hard check: it must predict exa
 source run and every one of its requests must reveal something. And for all three, every revealed
 value must be a requested draw at its own row (`draw_reveal_check`): a dropped draw stays hidden.
 
+BAND_SKIP (M9-1, ADR-0014) needs a `band` block with only its `drop_share` q. At a draw row it keeps
+every drawn panel iff |score - threshold| <= δ, with the fit's frozen threshold; δ per fit is the
+(1 - q)-quantile of |score - threshold| over the fit's training draw rows (a draw of any panel in
+the cleaned record), from the source run's stored out-of-fold scores (mix: that outer fold's rows
+only). `band_check.json` records δ and the training skip share per fit and the realised share of
+skipped draw rows per scored part. Every reduction run's `scores.json` also carries the skip
+safety (`sepsis.replay.clinical.skip_safety`: critical results missed, guideline-protected skips).
+
 The final flag (M8-1, `final_eval: true`): the one other entry point that unlocks the test parts
 (with `sepsis.eval.final_eval`). Allowed only for NONE, with `final-` ids, on a final source run
 (its meta.json says eval `test`, its id starts with `final-`) made under a tag HEAD still carries,
@@ -46,7 +54,7 @@ import json
 import shutil
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -58,6 +66,7 @@ from sepsis.action.baselines import AllPolicy, NonePolicy
 from sepsis.action.policy import Policy
 from sepsis.action.voi import VoiPolicy
 from sepsis.config import EVAL_CONFIG, load_yaml
+from sepsis.data.clean import clean
 from sepsis.data.splits import load_patient_hours, load_project_split
 from sepsis.eval import run_experiment
 from sepsis.eval.final_eval import (
@@ -86,13 +95,17 @@ from sepsis.eval.scorer import scorer_sha256
 from sepsis.eval.tables import KEYS
 from sepsis.labels.build_voi_features import VoiInputs, load_voi_inputs
 from sepsis.labels.voi import load_voi_config
-from sepsis.replay.baselines import AsRecordedPolicy
+from sepsis.replay.baselines import AsRecordedPolicy, drawn_panels
+from sepsis.replay.clinical import load_skip_safety
 from sepsis.replay.engine import ReplayResult
 from sepsis.replay.models import ReplayModel, replay_models, replay_setup, score_replay
-from sepsis.replay.reduce import KeepAllPolicy, RandomDropPolicy, ReducePolicy
+from sepsis.replay.reduce import BandSkipPolicy, KeepAllPolicy, RandomDropPolicy, ReducePolicy
 from sepsis.replay.reveal import REVEALED
 from sepsis.replay.voi_fit import (
     VoiPolicyConfig,
+    band_train_skip_share,
+    band_training_distances,
+    delta_for_skip_share,
     fit_voi_models,
     lambda_for_drop_share,
     lambda_from_quantile,
@@ -118,9 +131,11 @@ VOI_KEYS = {"targets_config", "policy_config"}  # plus exactly one of LAMBDA_KEY
 LAMBDA_KEYS = ("lambda", "lambda_quantile")
 REDUCE, RANDOM_DROP = "REDUCE", "RANDOM_DROP"  # need the `reduce` block (ADR-0012)
 REDUCE_KEYS = {"targets_config", "policy_config", "drop_share", "seed"}
+BAND = "BAND_SKIP"  # needs the `band` block (M9-1, ADR-0014)
+BAND_KEYS = {"drop_share"}
 # Policies that reveal with a look-back of 1 row (`lookback_rows`, ADR-0012): every reveal must be
-# a requested draw at its own row (`draw_reveal_check`).
-ONE_ROW = ("KEEP_ALL", RANDOM_DROP, REDUCE)
+# a requested draw at its own row (`draw_reveal_check`), and their scores carry the skip safety.
+ONE_ROW = ("KEEP_ALL", RANDOM_DROP, REDUCE, BAND)
 SCORE_KEYS = ("A_to_B", "B_to_A", "mix_A", "mix_B")  # the LOG's four results, in order
 ATOL = 1e-9
 
@@ -137,7 +152,9 @@ def check_replay_config(cfg: Any, path: Path) -> dict[str, Any]:
     names = set(cfg.get("policies") or {})
     voi = VOI in names
     reduce = bool({REDUCE, RANDOM_DROP} & names)
+    band = BAND in names
     wanted = CONFIG_KEYS | ({"voi"} if voi else set()) | ({"reduce"} if reduce else set())
+    wanted |= {"band"} if band else set()
     wanted |= {FINAL_KEY} & set(cfg)
     if FINAL_KEY in cfg and not isinstance(cfg[FINAL_KEY], bool):
         raise ValueError(f"{path}: {FINAL_KEY} must be true or false")
@@ -145,10 +162,12 @@ def check_replay_config(cfg: Any, path: Path) -> dict[str, Any]:
         raise ValueError(
             f"{path}: the replay config needs exactly the keys {sorted(wanted)} "
             "(the voi block only with the VOI policy, the reduce block only with REDUCE or "
-            "RANDOM_DROP)"
+            "RANDOM_DROP, the band block only with BAND_SKIP)"
         )
     if reduce:
         _check_reduce_block(cfg["reduce"], path)
+    if band:
+        _check_band_block(cfg["band"], path)
     if voi:
         block = cfg["voi"]
         if not isinstance(block, dict) or not VOI_KEYS <= set(block):
@@ -185,6 +204,14 @@ def _check_reduce_block(block: Any, path: Path) -> None:
         raise ValueError(f"{path}: reduce.drop_share must be in (0, 1), got {q!r}")
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         raise ValueError(f"{path}: reduce.seed must be a non-negative integer, got {seed!r}")
+
+
+def _check_band_block(block: Any, path: Path) -> None:
+    if not isinstance(block, dict) or set(block) != BAND_KEYS:
+        raise ValueError(f"{path}: band needs exactly the keys {sorted(BAND_KEYS)}")
+    q = block["drop_share"]
+    if isinstance(q, bool) or not isinstance(q, int | float) or not 0 < q < 1:
+        raise ValueError(f"{path}: band.drop_share must be in (0, 1), got {q!r}")
 
 
 def reduce_models_config(block: Mapping[str, Any]) -> VoiPolicyConfig:
@@ -476,6 +503,64 @@ def reduce_policy_factory(
     return build
 
 
+def band_policy_factory(
+    source_dir: Path,
+    setup: str,
+    draw_rows: Collection[tuple[str, int]],
+    drop_share: float,
+    panels: Mapping[str, Any],
+    checks: list[dict[str, Any]],
+) -> Callable[[ReplayModel], BandSkipPolicy]:
+    """BAND_SKIP per fit (M9-1, ADR-0014): δ from the fit's training side only.
+
+    The distances are |out-of-fold score - the fit's frozen threshold| at the fit's training draw
+    rows, from the source run's stored `<setup>/predictions.parquet` (`kind == 'oof'`; mix: the
+    rows of the fit's outer fold, its inner CV over that fold's training side), as the threshold
+    itself was tuned. `draw_rows` may hold every dev patient's draw rows; only the fit's
+    `trained_ids` are read. δ, the training skip share and the counts go to `checks`."""
+    stored = pd.read_parquet(Path(source_dir) / setup / "predictions.parquet")
+
+    def build(item: ReplayModel) -> BandSkipPolicy:
+        trained = set(item.trained_ids)
+        mine = {key for key in draw_rows if key[0] in trained}
+        distances = band_training_distances(
+            stored, mine, item.threshold, outer_fold=item.outer_fold, trained_ids=trained
+        )
+        delta = delta_for_skip_share(distances, drop_share)
+        skip = band_train_skip_share(distances, delta)
+        print(
+            f"[replay] {item.setup} outer {item.outer_fold}: band delta {delta:.6g}, "
+            f"training skip share {skip:.3f}",
+            flush=True,
+        )
+        checks.append(
+            {
+                "setup": item.setup,
+                "outer_fold": item.outer_fold,
+                "threshold": item.threshold,
+                "drop_share": drop_share,
+                "delta": delta,
+                "train_draw_rows": len(distances),
+                "train_skip_share": skip,
+            }
+        )
+        return BandSkipPolicy(item.threshold, delta, panels)
+
+    return build
+
+
+def band_check(
+    fits: list[dict[str, Any]], scores: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
+    """`band_check.json`: δ per fit and the realised skip shares on the eval side per scored part
+    (draw rows with no panel requested, and single draws), from the run's scores."""
+    return {
+        "fits": fits,
+        "eval_skip_share": {k: v.get("skipped_draw_row_share") for k, v in scores.items()},
+        "eval_skipped_draw_share": {k: v.get("skipped_draw_share") for k, v in scores.items()},
+    }
+
+
 def check_final_replay(
     cfg: Mapping[str, Any],
     source_dir: Path,
@@ -568,7 +653,7 @@ def main(
 
     # 1. Refuse runs that must not start, before any computation.
     cfg = load_replay_config(args.config)
-    known = sorted({*POLICIES, VOI, REDUCE, RANDOM_DROP})
+    known = sorted({*POLICIES, VOI, REDUCE, RANDOM_DROP, BAND})
     unknown = sorted(set(cfg["policies"]) - set(known))
     if unknown:
         raise RunRefusedError(f"unknown policies {unknown}; known: {known}")
@@ -627,6 +712,10 @@ def main(
     voi_inputs = reduce_inputs = None
     voi_checks: list[dict[str, Any]] = []
     reduce_checks: list[dict[str, Any]] = []
+    band_checks: list[dict[str, Any]] = []
+    draw_rows: set[tuple[str, int]] = set()
+    if BAND in cfg["policies"]:  # every dev draw row; each fit reads only its training side's
+        draw_rows = set(drawn_panels(clean(dev.hours, dev.settings.cleaning), panels))
     if voi_cfg is not None:
         voi_inputs = load_voi_inputs(Path(cfg["voi"]["targets_config"]), source_dir, dev)
     if REDUCE in cfg["policies"]:
@@ -667,17 +756,27 @@ def main(
             elif name == RANDOM_DROP:
                 block = cfg["reduce"]
                 policy = RandomDropPolicy(float(block["drop_share"]), int(block["seed"]), panels)
+            elif name == BAND:
+                policy = band_policy_factory(
+                    source_dir,
+                    setup,
+                    draw_rows,
+                    float(cfg["band"]["drop_share"]),
+                    panels,
+                    band_checks,
+                )
             else:
                 policy = POLICIES[name](panels)
             results[name][setup] = replay_setup(source_dir, setup, policy, dev=dev, models=models)
             seconds[name] += time.perf_counter() - t0
 
     # 3. Score and write each policy's run folder as <id>.partial.
+    safety = load_skip_safety() if set(ids) & set(ONE_ROW) else None
     scores = {
         name: {
             key: value
             for s, r in by_setup.items()
-            for key, value in score_replay(r, s, dev).items()
+            for key, value in score_replay(r, s, dev, safety if name in ONE_ROW else None).items()
         }
         for name, by_setup in results.items()
     }
@@ -701,6 +800,8 @@ def main(
             _write_json(partial / "voi_check.json", voi_checks)
         if name == REDUCE:
             _write_json(partial / "voi_check.json", reduce_checks)
+        if name == BAND:
+            _write_json(partial / "band_check.json", band_check(band_checks, scores[name]))
         _write_json(
             partial / "meta.json",
             {
@@ -718,12 +819,13 @@ def main(
                 "replay_seconds": round(seconds[name], 1),
                 **({"voi": dict(cfg["voi"])} if name == VOI else {}),
                 **({"reduce": dict(cfg["reduce"])} if name in (REDUCE, RANDOM_DROP) else {}),
+                **({"band": dict(cfg["band"])} if name == BAND else {}),
                 "wall_seconds": round(time.perf_counter() - started, 1),
             },
         )
         partials[name] = partial
     print(json.dumps(scores, indent=1))
-    for checks in (voi_checks, reduce_checks):
+    for checks in (voi_checks, reduce_checks, band_checks):
         if checks:
             print(pd.DataFrame(checks).to_string(index=False))
 

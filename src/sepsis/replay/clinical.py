@@ -11,6 +11,12 @@
 - **Draws kept** (M6-3, ADR-0012): per panel, the share of the clinicians' draws (the record has a
   value of P at row t) where the policy requested P at that same row (any status), over all draws
   and over each patient's first draw of P.
+- **Skip safety** (M9-1, ADR-0014 §4), reduction runs only: over the skipped draws (a drawn panel
+  not requested at its row), the share whose recorded value was critical (`configs/stability.yaml`
+  `critical`: Lactate at or above its limit, or a SOFA component scoring more than the value the
+  replay's view showed) and the share a never-skip rule protects
+  (`src/sepsis/guideline/rules/never_skip.yaml`). The view is rebuilt from the requests with the
+  reduction policies' look-back of 1 row, so these measures exist only for those policies.
 
 The windows are the official utility's (`configs/labels.yaml`); dt counts rows from t_sepsis.
 These read the record and the labels, like the scorer: evaluation only, never in `sepsis.action`
@@ -22,25 +28,30 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from sepsis.config import CLEANING_CONFIG, load_yaml
+from sepsis.config import CLEANING_CONFIG, FEATURES_CONFIG, load_yaml
 from sepsis.data.clean import clean
-from sepsis.data.panels import PANELS_CONFIG
+from sepsis.data.panels import PANEL_NAMES, PANELS_CONFIG, lab_to_panel
 from sepsis.data.splits import load_patient_hours, load_project_split
+from sepsis.features.clinical import sofa_score
+from sepsis.guideline.never_skip import load_never_skip_rules, protected_panels, rule_labs
 from sepsis.labels.onset import t_sepsis
 from sepsis.labels.utility import LABELS_CONFIG, UtilityConstants
 from sepsis.replay.baselines import drawn_panels
+from sepsis.replay.reduce import REDUCTION_POLICIES
 
 KEYS = ["patient_id", "hour"]
 ANY = "ANY"
 SETUPS = ("A_to_B", "B_to_A", "mix")
 RUNS_DIR = Path("experiments/runs")
+STABILITY_CONFIG = Path("configs/stability.yaml")
 
 
 def onset_rows(hours: pd.DataFrame) -> pd.Series:
@@ -181,23 +192,169 @@ def draw_kept_shares(
     return out
 
 
+@dataclass(frozen=True)
+class SkipSafety:
+    """What the skip-safety measures read: the SOFA cut points (`configs/features.yaml`
+    `thresholds.sofa`), the `critical` block of `configs/stability.yaml` and the never-skip
+    rules."""
+
+    sofa: Mapping[str, Any]
+    critical: Mapping[str, Any]
+    rules: Sequence[Mapping[str, Any]]
+
+
+def load_skip_safety() -> SkipSafety:
+    """The skip-safety settings from their config files (the I/O edge)."""
+    return SkipSafety(
+        sofa=load_yaml(FEATURES_CONFIG)["thresholds"]["sofa"],
+        critical=load_yaml(STABILITY_CONFIG)["critical"],
+        rules=load_never_skip_rules(),
+    )
+
+
+def skipped_draws(
+    requests: pd.DataFrame, record: pd.DataFrame, panels_config: Mapping[str, Any]
+) -> pd.DataFrame:
+    """`patient_id, hour, panel` of every draw in `record` (AS_RECORDED's definition) that has no
+    request of its panel at its own row (any status counts as a request)."""
+    drawn = drawn_panels(record, panels_config)
+    asked = set(
+        zip(requests["patient_id"], requests["hour"].astype(int), requests["panel"], strict=True)
+    )
+    rows = sorted(
+        (
+            (pid, t, panel)
+            for (pid, t), panels in drawn.items()
+            for panel in panels
+            if (pid, t, panel) not in asked
+        ),
+        key=lambda r: (r[0], r[1], PANEL_NAMES.index(r[2])),
+    )
+    return pd.DataFrame(rows, columns=[*KEYS, "panel"]).astype({"hour": int})
+
+
+def shown_at_draws(
+    draws: pd.DataFrame,
+    requests: pd.DataFrame,
+    record: pd.DataFrame,
+    panels_config: Mapping[str, Any],
+    labs: Sequence[str],
+) -> pd.DataFrame:
+    """`draws` plus, per lab, `<lab>` and `<lab>_row`: the latest value the replay's view showed
+    at each draw's row t and the row it was recorded (NaN if none).
+
+    Rebuilt from the requests of a reduction policy (look-back of 1 row, ADR-0012): a request of
+    P at row r shows P's values recorded at row r from r + reveal delay on. So a skipped draw is
+    never shown, and a value requested at t is not shown at t."""
+    delay = int(panels_config["reveal_delay_rows"])
+    panel_of = lab_to_panel(dict(panels_config))
+    asked = requests[[*KEYS, "panel"]].drop_duplicates().astype({"hour": int})
+    out = draws.reset_index(drop=True).assign(_order=lambda d: np.arange(len(d)))
+    out = out.astype({"hour": int}).sort_values("hour", kind="stable")
+    for lab in labs:
+        values = record.loc[record[lab].notna(), [*KEYS, lab]].astype({"hour": int})
+        shown = values.assign(panel=panel_of[lab]).merge(asked, on=[*KEYS, "panel"])
+        shown = shown.assign(_visible=shown["hour"] + delay, **{f"{lab}_row": shown["hour"]})
+        shown = shown[["patient_id", "_visible", lab, f"{lab}_row"]].sort_values("_visible")
+        out = pd.merge_asof(
+            out,
+            shown.astype({"_visible": int, f"{lab}_row": float}),
+            left_on="hour",
+            right_on="_visible",
+            by="patient_id",
+            direction="backward",
+        ).drop(columns="_visible")
+    return out.sort_values("_order").drop(columns="_order").reset_index(drop=True)
+
+
+def _first_alarm(predictions: pd.DataFrame) -> pd.Series:
+    alarmed = predictions[predictions["alarm"].astype(int) == 1]
+    return alarmed.groupby("patient_id")["hour"].min().astype(float)
+
+
+def skip_safety(
+    predictions: pd.DataFrame,
+    requests: pd.DataFrame,
+    record: pd.DataFrame,
+    panels_config: Mapping[str, Any],
+    safety: SkipSafety,
+) -> dict[str, float | int | None]:
+    """The skip safety of one scored part of a reduction run (M9-1, ADR-0014 §4).
+
+    `skipped_draws` and `skipped_draw_share` (of all draws), `skipped_draw_row_share` (draw rows
+    where no drawn panel was requested, of all draw rows: BAND_SKIP's unit); over the skipped draws,
+    `critical_missed_share` (the recorded value at the draw was critical) and
+    `guideline_protected_skip_share` (a never-skip rule, reading only the view and alarms at or
+    before the draw's row, names its panel). `None` when nothing was skipped. Evaluation only."""
+    mine = record[record["patient_id"].isin(predictions["patient_id"])]
+    drawn = drawn_panels(mine, panels_config)
+    n_draws = sum(len(p) for p in drawn.values())
+    skipped = skipped_draws(requests, mine, panels_config)
+    per_row = skipped.groupby(KEYS, sort=False)["panel"].size()
+    rows_skipped = sum(int(n == len(drawn[key])) for key, n in per_row.items())
+    out: dict[str, float | int | None] = {
+        "skipped_draws": len(skipped),
+        "skipped_draw_share": _share(len(skipped), n_draws),
+        "skipped_draw_row_share": _share(rows_skipped, len(drawn)),
+        "critical_missed_share": None,
+        "guideline_protected_skip_share": None,
+    }
+    if skipped.empty:
+        return out
+    critical, sofa = safety.critical, safety.sofa
+    rise = critical["sofa_rise"]
+    sofa_labs = [sofa[c]["column"] for c in rise["components"]]
+    labs = sorted({*rule_labs(safety.rules, sofa), *sofa_labs})
+    table = shown_at_draws(skipped, requests, mine, panels_config, labs)
+    lactate = critical["lactate"]["column"]
+    recorded = skipped.merge(
+        mine[[*KEYS, *sorted({lactate, *sofa_labs})]].astype({"hour": int}), on=KEYS, how="left"
+    )
+    panel_of = lab_to_panel(dict(panels_config))
+    panel = skipped["panel"].to_numpy()
+    is_critical = (panel == panel_of[lactate]) & (
+        recorded[lactate].to_numpy(dtype=float) >= float(critical["lactate"]["at_or_above"])
+    )
+    for component in rise["components"]:
+        spec = sofa[component]
+        now = sofa_score(recorded[spec["column"]], spec).to_numpy(dtype=float)
+        before = sofa_score(table[spec["column"]], spec).fillna(0.0).to_numpy(dtype=float)
+        is_critical |= (panel == panel_of[spec["column"]]) & (
+            now - before >= int(rise["min_points"])
+        )
+    first = table["patient_id"].map(_first_alarm(predictions))
+    table["first_alarm"] = first.where(first <= table["hour"])
+    fired = protected_panels(safety.rules, table, sofa)
+    protected = np.array(
+        [bool(fired.at[i, p]) if p in fired.columns else False for i, p in enumerate(panel)]
+    )
+    out["critical_missed_share"] = float(is_critical.mean())
+    out["guideline_protected_skip_share"] = float(protected.mean())
+    return out
+
+
 def clinical_metrics(
     predictions: pd.DataFrame,
     requests: pd.DataFrame | None,
     record: pd.DataFrame,
     panels_config: Mapping[str, Any],
     c: UtilityConstants,
+    safety: SkipSafety | None = None,
 ) -> dict[str, float | None]:
     """The metrics of one scored part (one setup, or one hospital of mix) under the flat
     `scores.json` keys: `lead_*`, `onset_<PANEL>_<stat>` and the draw kept shares. `record`: the
-    cleaned whole records (at least of the patients in `predictions`)."""
+    cleaned whole records (at least of the patients in `predictions`). With `safety` (reduction
+    runs only, whose view the requests rebuild) also the skip safety (`skip_safety`)."""
     mine = record[record["patient_id"].isin(predictions["patient_id"])]
     lead = lead_time(predictions, mine, c)
-    return {
+    out = {
         **{LEAD_KEYS[k]: v for k, v in lead.items()},
         **onset_agreement(requests, mine, panels_config, c),
         **draw_kept_shares(requests, mine, panels_config),
     }
+    if safety is not None and requests is not None:
+        out.update(skip_safety(predictions, requests, mine, panels_config, safety))  # type: ignore[arg-type]
+    return out
 
 
 # --- Backfill CLI ---------------------------------------------------------------------------------
@@ -229,12 +386,18 @@ def backfill(
     split: pd.DataFrame,
     panels_config: Mapping[str, Any],
     c: UtilityConstants,
+    safety: SkipSafety | None = None,
 ) -> dict[str, dict[str, float | None]]:
     """The clinical metrics of a finished run folder, under the `scores.json` keys: `A_to_B`,
     `B_to_A`, and mix scored per hospital (`mix_A`, `mix_B`; never merged, ADR-0004).
 
     `record`: the cleaned dev records. A setup without `requests.parquet` (an experiment run)
-    gets the clinician side of the agreement only."""
+    gets the clinician side of the agreement only. With `safety`, a reduction run (its
+    `meta.json` policy is one of `REDUCTION_POLICIES`) also gets the skip safety."""
+    meta = Path(run_dir) / "meta.json"
+    policy = json.loads(meta.read_text(encoding="utf-8")).get("policy") if meta.exists() else None
+    if policy not in REDUCTION_POLICIES:
+        safety = None
     hospital = split.set_index("patient_id")["hospital"]
     out: dict[str, dict[str, float | None]] = {}
     for setup in SETUPS:
@@ -245,7 +408,7 @@ def backfill(
         path = folder / "requests.parquet"
         requests = pd.read_parquet(path) if path.exists() else None
         if setup != "mix":
-            out[setup] = clinical_metrics(predictions, requests, record, panels_config, c)
+            out[setup] = clinical_metrics(predictions, requests, record, panels_config, c, safety)
             continue
         where = predictions["patient_id"].map(hospital)
         for name in sorted(where.dropna().unique()):
@@ -253,7 +416,7 @@ def backfill(
             theirs = None
             if requests is not None:
                 theirs = requests[requests["patient_id"].map(hospital).eq(name).to_numpy()]
-            out[f"mix_{name}"] = clinical_metrics(mine, theirs, record, panels_config, c)
+            out[f"mix_{name}"] = clinical_metrics(mine, theirs, record, panels_config, c, safety)
     return out
 
 
@@ -283,8 +446,9 @@ def main(
     panels = load_yaml(PANELS_CONFIG)
     c = UtilityConstants.from_config(load_yaml(LABELS_CONFIG))
     record = clean(hours, load_yaml(CLEANING_CONFIG))
+    safety = load_skip_safety()
     for run_id, folder in folders.items():
-        table = pd.DataFrame(backfill(folder, record, split, panels, c))
+        table = pd.DataFrame(backfill(folder, record, split, panels, c, safety))
         print(f"\n== {run_id} ==")
         print(table.to_string(float_format=lambda v: f"{v:.3f}"))
     return 0

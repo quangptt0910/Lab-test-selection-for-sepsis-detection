@@ -1,0 +1,104 @@
+# Never-skip rules (M9-1, ADR-0014 §4; format of ADR-0003). Read by sepsis.guideline.never_skip.
+#
+# A rule names one panel that a reduction policy should not have skipped at a draw, given only
+# what the replay's view and alarms showed at or before that row. They are MEASURED, not enforced:
+# `guideline_protected_skip_share` (sepsis.replay.clinical) is the share of skipped draws that at
+# least one rule protects. Enforcing them inside a policy is future work (ADR-0014 §4).
+#
+# Condition types (all read rows <= t only):
+#   alarm_onset:       t - a in [window_rows[0], window_rows[1]], a = the patient's first alarm row
+#                      (a <= t). Row a itself counts: the alarm at a is set before the policy decides.
+#   shown_value:       the latest value of `lab` the view shows at t satisfies `op value`, and
+#                      t - r in [window_rows[0], window_rows[1]], r = the row that value was recorded.
+#   shown_sofa_point:  the latest value of the SOFA component's lab the view shows at t scores at
+#                      least `min_points` (cut points: configs/features.yaml thresholds.sofa).
+# Windows count rows (ADR-0005). A rule with nothing shown (no alarm yet, no value) does not fire.
+#
+# Status: draft until a person reviews it. The `quote` fields marked TODO-verify are filled by the
+# head chef from the source text, word for word; never from memory (add-guideline-rule skill).
+
+- rule_id: NSK-LACTATE-ALARM-01
+  status: draft
+  source:
+    doc: SSC-2021-adult
+    title: "Surviving Sepsis Campaign 2021, Recommendation 3 (weak, low quality); doi 10.1007/s00134-021-06506-y"
+    statement: "Recommendation 3"
+    page: null
+    quote: "For adults suspected of having sepsis, we suggest measuring blood lactate."
+    paraphrase: "SSC 2026 keeps it: 'we suggest measuring blood lactate' (conditional, low certainty; doi 10.1097/CCM.0000000000007075). See docs/research/ssc-lactate-statements.md"
+  provenance: guideline_statement
+  applies_to: "Age >= 18"
+  trigger: alarm first turns on (the risk alarm stands in for 'sepsis suspected')
+  trigger_provenance: {type: project_assumption, notes: "no clinician suspicion in the data; the alarm is the system's suspicion"}
+  condition: {type: alarm_onset, window_rows: [0, 3]}
+  condition_provenance: {type: project_assumption, notes: "3 rows after the first alarm stands in for 'within the first hour(s)'; rows are hours"}
+  action: {type: FORCE, panel: LACTATE}
+  explanation: "Lactate is measured when sepsis is first suspected."
+
+- rule_id: NSK-LACTATE-REPEAT-01
+  status: draft
+  source:
+    doc: SSC-hour1-bundle-2018
+    title: "Levy, Evans, Rhodes. The Surviving Sepsis Campaign Bundle: 2018 update. Crit Care Med 2018;46:997-1000; doi 10.1097/CCM.0000000000003119"
+    statement: "Fig. 1 / Table 1 (weak recommendation, low quality of evidence)"
+    page: null
+    quote: "Measure lactate level. Remeasure if initial lactate is >2 mmol/L."
+    paraphrase: "The 2-4 h window is only in the paper's text: 'If initial lactate is elevated (> 2mmol/L), it should be remeasured within 2-4 h to guide resuscitation'. SSC 2026 says only 'serial lactate measurements'. See docs/research/ssc-lactate-statements.md"
+  provenance: guideline_statement
+  applies_to: "Age >= 18"
+  trigger: a shown lactate above 2 mmol/L
+  condition: {type: shown_value, lab: Lactate, op: ">", value: 2.0, window_rows: [2, 4]}
+  condition_provenance: {type: guideline_remark, notes: "the 2-4 h window is from the bundle paper's narrative text, not a graded element; counted from the elevated value's recorded row; the latest shown lactate only"}
+  action: {type: FORCE, panel: LACTATE}
+  explanation: "An elevated lactate is repeated within 2-4 hours."
+
+- rule_id: NSK-SOFA-RENAL-01
+  status: draft
+  source:
+    doc: Sepsis-3
+    title: "Sepsis-3 (organ dysfunction as SOFA points)"
+    statement: null
+    page: null
+    quote: null
+    paraphrase: "Sepsis-3 defines organ dysfunction by SOFA points; it does not prescribe repeat labs"
+  provenance: project_assumption
+  applies_to: "Age >= 18"
+  trigger: the last shown creatinine scored a SOFA point
+  condition: {type: shown_sofa_point, component: renal, min_points: 1}
+  condition_provenance: {type: project_assumption, notes: "a lab showing organ dysfunction is followed up"}
+  action: {type: FORCE, panel: CHEM}
+  explanation: "Creatinine showed renal dysfunction, so the chemistry panel is followed up."
+
+- rule_id: NSK-SOFA-LIVER-01
+  status: draft
+  source:
+    doc: Sepsis-3
+    title: "Sepsis-3 (organ dysfunction as SOFA points)"
+    statement: null
+    page: null
+    quote: null
+    paraphrase: "Sepsis-3 defines organ dysfunction by SOFA points; it does not prescribe repeat labs"
+  provenance: project_assumption
+  applies_to: "Age >= 18"
+  trigger: the last shown bilirubin scored a SOFA point
+  condition: {type: shown_sofa_point, component: liver, min_points: 1}
+  condition_provenance: {type: project_assumption, notes: "a lab showing organ dysfunction is followed up"}
+  action: {type: FORCE, panel: LFT}
+  explanation: "Bilirubin showed liver dysfunction, so the liver panel is followed up."
+
+- rule_id: NSK-SOFA-COAG-01
+  status: draft
+  source:
+    doc: Sepsis-3
+    title: "Sepsis-3 (organ dysfunction as SOFA points)"
+    statement: null
+    page: null
+    quote: null
+    paraphrase: "Sepsis-3 defines organ dysfunction by SOFA points; it does not prescribe repeat labs"
+  provenance: project_assumption
+  applies_to: "Age >= 18"
+  trigger: the last shown platelet count scored a SOFA point
+  condition: {type: shown_sofa_point, component: coagulation, min_points: 1}
+  condition_provenance: {type: project_assumption, notes: "a lab showing organ dysfunction is followed up"}
+  action: {type: FORCE, panel: CBC}
+  explanation: "Platelets showed coagulation dysfunction, so the blood count is followed up."

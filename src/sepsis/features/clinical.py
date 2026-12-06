@@ -56,6 +56,12 @@ def _sofa_score(x: pd.Series, rule: Mapping[str, Any]) -> pd.Series:
     return score.where(x.notna())
 
 
+def sofa_score(x: pd.Series, rule: Mapping[str, Any]) -> pd.Series:
+    """One SOFA component's points for the values `x` under its `thresholds.sofa` rule; NaN where
+    `x` is NaN. Public for the evaluation-only safety measures (`sepsis.replay.clinical`)."""
+    return _sofa_score(x.astype(float), rule)
+
+
 def sofa_components(values: pd.DataFrame, sofa: Mapping[str, Any]) -> pd.DataFrame:
     """`sofa_<component>`: one SOFA score per component; NaN when its input is missing."""
     return pd.DataFrame(

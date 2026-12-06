@@ -1,0 +1,22 @@
+# Lab skip review (M9-1, ADR-0014). Read by sepsis.replay.clinical (evaluation only: it reads the
+# record, never feeds a policy).
+#
+# critical: a skipped draw (a drawn panel the reduction policy did not request at its row) whose
+# recorded value was critical. `critical_missed_share` = critical skipped draws / skipped draws.
+#   - lactate: the recorded Lactate at the draw's row is at or above `at_or_above`.
+#   - sofa_rise: for each listed SOFA component (names of configs/features.yaml thresholds.sofa,
+#     whose cut points are used; never duplicated here), the recorded value at the draw's row
+#     scores at least `min_points` more than the last value the replay view showed at that row
+#     (a component with nothing shown scores 0, as in PartialSOFA, ADR-0002).
+critical:
+  lactate:
+    column: Lactate
+    at_or_above: 4.0     # mmol/L
+    # provenance: external_spec (SSC hour-1 bundle / SEP-1: lactate >= 4 mmol/L triggers 30 mL/kg
+    # crystalloid). Not yet checked word for word against the source text, so tagged
+    # project_assumption until it is (ADR-0003 provenance rules).
+    provenance: project_assumption
+  sofa_rise:
+    components: [renal, liver, coagulation]   # Creatinine, Bilirubin_total, Platelets
+    min_points: 1
+    provenance: project_assumption

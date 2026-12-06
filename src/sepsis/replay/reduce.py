@@ -15,6 +15,8 @@ request of the same panel. That is the definition of keep and drop (ADR-0012), n
   the baseline at the same drop share, independent of everything else in the record.
 - REDUCE keeps a drawn panel P iff VoI_P(x_t) > lambda x cost_P, with the VoI models fitted on the
   draw targets of the training side (`sepsis.replay.voi_fit`) and x_t the Step's feature row.
+- BAND_SKIP (M9-1, ADR-0014) keeps every panel drawn at row t iff |score_t - threshold| <= delta,
+  else none: the fit's frozen threshold and a delta from the training side's out-of-fold scores.
 """
 
 from __future__ import annotations
@@ -111,6 +113,32 @@ class RandomDropPolicy(_DrawPolicy):
         }
 
 
+class BandSkipPolicy(_DrawPolicy):
+    """Keeps every panel drawn at row t iff the risk is near the frozen threshold, else none.
+
+    Keep iff |score_t - threshold| <= delta (ties kept, so a score exactly at the threshold is
+    always kept). The decision is per patient-hour: all drawn panels together (ADR-0014). `delta`
+    is fitted per fit on the training side (`sepsis.replay.voi_fit.delta_for_skip_share`); an
+    infinite band keeps every draw, like KEEP_ALL."""
+
+    name = "BAND_SKIP"
+
+    def __init__(self, threshold: float, delta: float, panels_config: Mapping[str, Any]) -> None:
+        if isinstance(threshold, bool) or not np.isfinite(threshold):
+            raise ValueError(f"the threshold must be a finite number, got {threshold!r}")
+        if isinstance(delta, bool) or np.isnan(delta) or delta < 0:
+            raise ValueError(f"the band delta must be a number >= 0, got {delta!r}")
+        super().__init__(panels_config)
+        self.threshold, self.delta = float(threshold), float(delta)
+
+    def keep(self, step: Step, drawn: dict[str, frozenset[str]]) -> dict[str, frozenset[str]]:
+        scores = step.scores.loc[list(drawn)].astype(float)
+        if scores.isna().any():
+            raise ValueError(f"no risk score at a draw row: {list(scores[scores.isna()].index)}")
+        inside = (scores - self.threshold).abs() <= self.delta
+        return {pid: panels for pid, panels in drawn.items() if inside[pid]}
+
+
 class ReducePolicy(_DrawPolicy):
     """Keeps a drawn panel iff its VoI at the Step's feature row pays for its cost."""
 
@@ -147,3 +175,10 @@ class ReducePolicy(_DrawPolicy):
             pid: kept_panels(panels, voi[pid], self.lam, self.costs)
             for pid, panels in drawn.items()
         }
+
+
+# Every policy of this module (one-row look-back at the draws): their requests rebuild their view,
+# which the skip-safety measures read (`sepsis.replay.clinical`).
+REDUCTION_POLICIES = tuple(
+    p.name for p in (KeepAllPolicy, RandomDropPolicy, BandSkipPolicy, ReducePolicy)
+)

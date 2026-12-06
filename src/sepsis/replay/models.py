@@ -23,7 +23,7 @@ from sepsis.eval.refit import check_against_run, load_run, refit_plan
 from sepsis.eval.runner import FoldPlan, plan_setup
 from sepsis.eval.scorer import score, score_by_hospital
 from sepsis.features.builder import with_blocks
-from sepsis.replay.clinical import clinical_metrics
+from sepsis.replay.clinical import SkipSafety, clinical_metrics
 from sepsis.replay.engine import ReplayResult, labs_per_patient_day, replay, request_shares
 from sepsis.risk.base import RiskModel
 
@@ -153,31 +153,45 @@ def by_hospital(result: ReplayResult, split: pd.DataFrame) -> dict[str, ReplayRe
 
 
 def _metrics(
-    scores: object, part: ReplayResult, record: pd.DataFrame, dev: run_experiment.DevData
+    scores: object,
+    part: ReplayResult,
+    record: pd.DataFrame,
+    dev: run_experiment.DevData,
+    safety: SkipSafety | None = None,
 ) -> dict[str, float | None]:
-    """Official scores, test burden, and the clinical metrics (lead time, onset agreement)."""
+    """Official scores, test burden, and the clinical metrics (lead time, onset agreement, and
+    with `safety` the skip safety of a reduction policy)."""
     return {
         **asdict(scores),  # type: ignore[call-overload]
         "labs_per_patient_day": labs_per_patient_day(part.requests, part.predictions),
         **request_shares(part.requests),
         **clinical_metrics(
-            part.predictions, part.requests, record, dev.settings.panels, dev.settings.labels
+            part.predictions,
+            part.requests,
+            record,
+            dev.settings.panels,
+            dev.settings.labels,
+            safety,
         ),
     }
 
 
 def score_replay(
-    result: ReplayResult, setup: str, dev: run_experiment.DevData
+    result: ReplayResult,
+    setup: str,
+    dev: run_experiment.DevData,
+    safety: SkipSafety | None = None,
 ) -> dict[str, dict[str, float | None]]:
     """Official scores, test burden and clinical metrics of one setup's replay, under the runner's
     `scores.json` keys: `A_to_B` / `B_to_A`, or `mix_A` and `mix_B` (scored apart, ADR-0004).
 
-    The clinical metrics read the cleaned record and labels, like the scorer (evaluation only)."""
+    The clinical metrics read the cleaned record and labels, like the scorer (evaluation only).
+    `safety` only for the reduction policies, whose requests rebuild their view (M9-1)."""
     patients = set(result.predictions["patient_id"])
     labels = dev.labels[dev.labels["patient_id"].isin(patients)]
     record = clean(dev.hours[dev.hours["patient_id"].isin(patients)], dev.settings.cleaning)
     if setup != "mix":
-        return {setup: _metrics(score(labels, result.predictions), result, record, dev)}
+        return {setup: _metrics(score(labels, result.predictions), result, record, dev, safety)}
     scores = score_by_hospital(labels, result.predictions)
     parts = by_hospital(result, dev.split)
-    return {f"mix_{h}": _metrics(scores[h], parts[h], record, dev) for h in sorted(scores)}
+    return {f"mix_{h}": _metrics(scores[h], parts[h], record, dev, safety) for h in sorted(scores)}

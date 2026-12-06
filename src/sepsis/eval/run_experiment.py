@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import shutil
 import subprocess
 import sys
 import time
+import warnings
 from collections.abc import Callable, Mapping
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
@@ -168,11 +170,61 @@ def run_setup_job(job: SetupJob) -> SetupResult:
     )
 
 
-def append_log_row(log_path: Path, row: str) -> None:
-    """Append one row to the LOG; past rows are never edited."""
-    text = Path(log_path).read_text(encoding="utf-8")
-    newline = "" if text.endswith("\n") else "\n"
-    Path(log_path).write_text(text + newline + row + "\n", encoding="utf-8")
+def log_lock_path(log_path: Path) -> Path:
+    """The lock file that serialises LOG appends: `<log>.lock`, beside the LOG."""
+    return Path(log_path).with_name(Path(log_path).name + ".lock")
+
+
+def append_log_row(
+    log_path: Path, row: str, *, timeout_s: float = 120.0, poll_s: float = 0.1
+) -> None:
+    """Append one row to the LOG; past rows are never edited.
+
+    The read and rewrite happen under a lock file created with O_CREAT | O_EXCL (M9-1), so runs in
+    parallel processes never lose a row. A lock held for `timeout_s` raises TimeoutError and is
+    left alone (its owner removes it); ours is always removed, even when the append fails."""
+    lock = log_lock_path(log_path)
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except (FileExistsError, PermissionError):
+            # Windows reports a lock still being deleted ("delete pending") as PermissionError.
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"the LOG lock {lock} is still held after {timeout_s} s; "
+                    "remove it by hand if no run is writing the LOG"
+                ) from None
+            time.sleep(poll_s)
+    owner = f"pid {os.getpid()} {time.time_ns()}\n"
+    try:
+        try:
+            os.write(fd, owner.encode())
+        finally:
+            os.close(fd)
+        text = Path(log_path).read_text(encoding="utf-8")
+        newline = "" if text.endswith("\n") else "\n"
+        Path(log_path).write_text(text + newline + row + "\n", encoding="utf-8")
+    finally:
+        _release_lock(lock, owner, poll_s)
+
+
+def _release_lock(lock: Path, owner: str, poll_s: float, tries: int = 50) -> None:
+    """Remove the lock only if it is still ours; retry while Windows holds it (antivirus, indexer).
+
+    The row is already written, so a lock that cannot be removed warns rather than failing."""
+    for _ in range(tries):
+        try:
+            if lock.read_text(encoding="utf-8") != owner:
+                return
+            lock.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            time.sleep(poll_s)
+    warnings.warn(f"could not remove the LOG lock {lock}; remove it by hand", stacklevel=2)
 
 
 def open_partial(run_dir: Path) -> Path:
