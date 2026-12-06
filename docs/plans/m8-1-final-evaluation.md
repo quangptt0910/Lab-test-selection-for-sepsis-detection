@@ -84,3 +84,20 @@ Committed so far: 3f9b791. Everything below is fixed before `final-eval-v1`; non
    - `calibration.json`: threshold, Platt a and b, the setup and the training side;
    - sha256 of every file in `meta.json`.
    Test: both reloaded LightGBM files predict exactly what the in-run model predicted on the toy test rows.
+
+## Slice 5 (owner, 2026-12-06): the test-side analysis driver, before the tag
+Every analysis of the test outputs is code under `final-eval-v1`, so "no method change after test numbers" can be checked from the tag.
+
+`uv run python -m sepsis.eval.final_report configs/final_eval.yaml` reads the finished final run folders and writes `experiments/runs/final-report/` (gitignored, via `.partial`; analysis, no LOG row). Nothing is refit or tuned; no model is loaded.
+
+1. **Guards** (as `final_eval`): HEAD carries the tag, clean tree, no untracked src/configs; every input run folder exists, has `meta.json` with `eval: test` and the same tag; the output folder does not exist. It is the third unlocker of the test labels (`final_eval=True`), added to the AST allow-list test; it loads only the labels (`SepsisLabel`, hospital) and cleaned records of the test patients, which AS_RECORDED's labs per patient-day need. It also loads the dev labels (dev path, no unlock), which the stored-vs-refit Platt check and the out-of-fold utility calibration need.
+2. **Per run, setup and LOG key** (A_to_B, B_to_A, mix_A, mix_B, never merged), reusing `sepsis.eval.m82.analyse_setup` (generalised so its patient check is "scored rows are the run's eval part, out-of-fold rows are dev"):
+   - `final-b2-s0`: every `bootstrap.measures` of `configs/final_eval.yaml` (2000 resamples) on the display probability, AUROC/AUPRC on the raw score, the 3-of-5 alert as a secondary point, burden of alarm and alert, ICI/E50/E90 and the reliability curve, utility calibration. The Platt map is the one stored in `<setup>/calibration.json`; it must equal the refit from the run's out-of-fold rows (`platt_from_oof`), and a `platt: null` setup gets no calibration measures.
+   - `final-b0`, `final-news`: the alarm measures and AUROC/AUPRC on the same draws; paired B2 − B0 of `bootstrap.paired`. `final-news` also gets the fixed trigger score ≥ 5 (`operating_points.news_trigger`) as a secondary point.
+   - `final-b2-s1`, `final-b2-s2`: utility and AUROC points from `scores.json`; seed spread = max − min over s0–s2, reported beside the CIs.
+   - `final-r-none`: utility and labs per patient-day from its `scores.json`, next to AS_RECORDED (= `final-b2-s0`, labs counted from the records).
+3. **Dev vs test**: each test number next to its dev number (each final run's `reference` run: b2-001, b2-011, b2-012, b0-001, news-001; scores and `m82-dev/measures.json` when present), descriptive.
+4. **Outputs**: `measures.json`, `burden.json`, `calibration/` (per setup, reliability and utility-calibration CSVs), `summary.csv` (one row per run × LOG key, with patient and septic counts, and the per-hour sensitivity/specificity and seconds per patient-hour from each run's `measures.json`), figures (forest plot of utility and AUROC with CIs for B2/B0/NEWS per LOG key, dev point beside; reliability per setup; utility calibration), `meta.json` (sha, tag, input run ids and their meta hashes, wall seconds).
+5. **Tests** (hand-built final run folders, no real data): the guards; refusing a dev run as input; the stored-vs-refit Platt check; NEWS ≥ 5 equals `score > 4` on integer scores; paired difference on the same draws; seed spread; the AST allow-list updated; an end-to-end toy run writes every output.
+
+Out of scope: explanations on test (the offline checks and cards stay on dev patients; the saved models are not loaded), REDUCE on test.

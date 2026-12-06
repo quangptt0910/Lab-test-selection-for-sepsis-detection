@@ -106,7 +106,20 @@ from sepsis.labels.utility import UtilityConstants
 from sepsis.risk.base import RiskModel
 
 TOP_KEYS = {"tag", "reference_run", "runs", "bootstrap", "operating_points"}
+OPTIONAL_KEYS = {"report"}  # the test-side analysis (`sepsis.eval.final_report`)
 RUN_KEYS = {"id", "config", "note", "reference"}
+REPORT_KEYS = {
+    "id",
+    "primary",
+    "seed_repeats",
+    "references",
+    "paired_reference",
+    "replay_none",
+    "rank_measures",
+    "utility_bins",
+    "dev_measures",
+}
+RANK_MEASURES = ("auroc", "auprc")
 # Keys a run's experiment config may differ in from its reference run's stored config.
 FREE_KEYS = {"id", "note", "hypothesis"}
 # Untracked files here would run without being part of the tagged commit.
@@ -180,8 +193,9 @@ def _keys(section: Any, expected: set[str], where: str) -> Mapping[str, Any]:
 
 
 def validate_final_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the final config if it follows the schema; raise `ValueError` otherwise."""
-    _keys(cfg, TOP_KEYS, "the final config")
+    """Return the final config if it follows the schema; raise `ValueError` otherwise. The
+    `report` section is optional here (the final runs do not read it) and checked if present."""
+    _keys(cfg, TOP_KEYS | (OPTIONAL_KEYS & set(cfg)), "the final config")
     for key in ("tag", "reference_run"):
         if not isinstance(cfg[key], str) or not cfg[key]:
             raise ValueError(f"{key} must be a non-empty string")
@@ -201,7 +215,48 @@ def validate_final_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("run ids must be distinct")
     validate_bootstrap_settings(cfg["bootstrap"])
     validate_operating_points(cfg["operating_points"], run_ids=set(ids))
+    if "report" in cfg:
+        validate_report(cfg["report"], cfg)
     return dict(cfg)
+
+
+def validate_report(report: Any, cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the `report` section if valid against the final config `cfg`; raise `ValueError`
+    otherwise. Its runs are the config's runs (the replay a `final-` id); the primary run is not
+    a reference, the paired reference is one, and the fixed trigger's run is analysed."""
+    _keys(report, REPORT_KEYS, "report")
+    ids = {run["id"] for run in cfg["runs"]}
+    if not isinstance(report["id"], str) or not ID_PATTERN.match(report["id"]):
+        raise ValueError("report.id must be lowercase letters, digits and dashes")
+    if report["id"] in ids or report["id"] == report["replay_none"]:
+        raise ValueError("report.id must differ from every input run id")
+    references, seeds = report["references"], report["seed_repeats"]
+    for name, value in (("references", references), ("seed_repeats", seeds)):
+        if not isinstance(value, list) or not value or len(set(value)) != len(value):
+            raise ValueError(f"report.{name} must be a non-empty list of distinct run ids")
+    if report["primary"] not in ids or not set(references) <= ids or not set(seeds) <= ids:
+        raise ValueError(f"report: primary, references and seed_repeats must be runs of {ids}")
+    if report["primary"] in references or report["primary"] not in seeds:
+        raise ValueError("report: the primary run is a seed repeat and never a reference")
+    if report["paired_reference"] not in references:
+        raise ValueError("report.paired_reference must be one of report.references")
+    if cfg["operating_points"]["news_trigger"]["run"] not in references:
+        raise ValueError("report.references must hold operating_points.news_trigger.run")
+    replay = report["replay_none"]
+    if not isinstance(replay, str) or not replay.startswith(ID_PREFIX) or replay in ids:
+        raise ValueError(f"report.replay_none must be a {ID_PREFIX!r} replay id, not a run")
+    rank = report["rank_measures"]
+    if not isinstance(rank, list) or not set(rank) <= set(RANK_MEASURES):
+        raise ValueError(f"report.rank_measures must be a list of {list(RANK_MEASURES)}")
+    if not set(rank) <= set(cfg["bootstrap"]["measures"]):
+        raise ValueError("report.rank_measures must be measures of bootstrap.measures")
+    bins = report["utility_bins"]
+    if isinstance(bins, bool) or not isinstance(bins, int) or bins < 1:
+        raise ValueError("report.utility_bins must be an integer >= 1")
+    dev = report["dev_measures"]
+    if not isinstance(dev, str) or not ID_PATTERN.match(dev) or dev.startswith(ID_PREFIX):
+        raise ValueError("report.dev_measures must be a dev analysis id (never a final run)")
+    return dict(report)
 
 
 # --- Plans and setups -----------------------------------------------------------------------------

@@ -660,7 +660,11 @@ def test_the_project_final_replay_config() -> None:
 # --- Only the final evaluation unlocks the test part ----------------------------------------------
 
 SRC = Path(__file__).resolve().parents[1] / "src"
-UNLOCKERS = {"sepsis/eval/final_eval.py", "sepsis/replay/run_policies.py"}
+UNLOCKERS = {
+    "sepsis/eval/final_eval.py",
+    "sepsis/replay/run_policies.py",
+    "sepsis/eval/final_report.py",  # the test-side analysis: labels and cleaned records only
+}
 FORWARDER = "sepsis/data/splits.py"  # its loaders pass their own `final_eval` parameter on
 
 

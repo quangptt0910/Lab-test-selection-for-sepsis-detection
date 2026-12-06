@@ -67,7 +67,11 @@ from sepsis.eval.calibration import (
     with_display_probability,
 )
 from sepsis.eval.experiment_config import ID_PATTERN
-from sepsis.eval.operating_points import persistent_alerts, validate_persistence
+from sepsis.eval.operating_points import (
+    fixed_trigger_alarms,
+    persistent_alerts,
+    validate_persistence,
+)
 from sepsis.eval.refit import CROSS_HOSPITAL, SCORE_ATOL, check_against_run, load_run, refit_plan
 from sepsis.eval.run_experiment import (
     RUNS_DIR,
@@ -194,6 +198,33 @@ def log_keys(scored: pd.DataFrame, setup: str, split: pd.DataFrame) -> dict[str,
     return {f"mix_{h}": (hospital == h).to_numpy() for h in sorted(hospital.dropna().unique())}
 
 
+def check_patients(
+    predictions: pd.DataFrame, split: pd.DataFrame, setup: str, scored_part: str
+) -> None:
+    """Raise unless every scored row is a patient of `scored_part` of the split (`dev`, or `test`
+    in the final report) and every out-of-fold row a dev patient (the training side). A row of
+    any other `kind` (or none) is refused, so every row is checked."""
+    kinds = set(predictions["kind"].tolist())
+    if not kinds <= {"scored", "oof"}:
+        raise ValueError(f"{setup}: prediction rows of kind {sorted(map(str, kinds))}")
+    part = split.set_index("patient_id")["split"]
+    for kind, expected in (("scored", scored_part), ("oof", "dev")):
+        ids = set(predictions.loc[predictions["kind"] == kind, "patient_id"])
+        outside = sorted(p for p in ids if part.get(p) != expected)
+        if outside:
+            what = "scored" if kind == "scored" else "out-of-fold"
+            raise ValueError(
+                f"{setup}: {len(outside)} {what} patients are not {expected} patients, "
+                f"e.g. {outside[:3]}"
+            )
+
+
+PlattMaps = Callable[
+    [pd.DataFrame, pd.DataFrame, pd.DataFrame, str, UtilityConstants],
+    dict[Any, tuple[float, float]],
+]
+
+
 def analyse_setup(
     predictions: pd.DataFrame,
     threshold_entries: list[Mapping[str, Any]],
@@ -211,22 +242,29 @@ def analyse_setup(
     persistence: Mapping[str, int],
     utility_bins: int,
     calibrate: bool,
+    scored_part: str = "dev",
+    platt_maps: PlattMaps = fit_maps,
+    training_side: str | None = None,
+    fixed_trigger: float | None = None,
 ) -> dict[str, Any]:
-    """Calibration (if `calibrate`), CIs and burden of one dev setup folder's predictions.
+    """Calibration (if `calibrate`), CIs and burden of one setup folder's predictions.
 
-    `labels`: `patient_id, hour, hospital, SepsisLabel` of the dev patients; `targets`: their
-    `utility_targets`; `cleaned`: their cleaned records; `settings`: the bootstrap settings, of
-    which `measures` are computed on the display logits (the raw scores without a map) and
-    `rank_measures` (AUROC, AUPRC) on the raw scores, every setup and mix hospital alike; both on
-    the same draws (one patient set, one seed). Without a Platt map (a reference run, or no
-    finite fit) neither the calibration measures nor ICI / reliability are computed."""
-    dev = set(split.loc[split["split"] == "dev", "patient_id"])
+    `labels`: `patient_id, hour, hospital, SepsisLabel` of the patients of `predictions`;
+    `targets`: their `utility_targets`; `cleaned`: the cleaned records of the scored patients;
+    `settings`: the bootstrap settings, of which `measures` are computed on the display logits
+    (the raw scores without a map) and `rank_measures` (AUROC, AUPRC) on the raw scores, every
+    setup and mix hospital alike; both on the same draws (one patient set, one seed). Without a
+    Platt map (a reference run, or no finite fit) neither the calibration measures nor ICI /
+    reliability are computed.
+
+    `check_patients` refuses scored rows outside `scored_part` of the split (dev for M8-2, test
+    for the final report) and out-of-fold rows outside dev. `platt_maps` gives the Platt map of
+    each fit (`fit_maps` refits a dev run's; the final report checks the stored map against its
+    refit), `training_side` names its fit rows in `calibration.json` (default M8-2's).
+    `fixed_trigger`: alarms at `score >= fixed_trigger` on the raw score as a further secondary
+    point (`fixed_trigger`, NEWS2's clinical trigger), next to the persistence alert."""
     scored = predictions[predictions["kind"] == "scored"].reset_index(drop=True)
-    outside = sorted(set(predictions["patient_id"]) - dev)
-    if outside:
-        raise ValueError(
-            f"{setup}: {len(outside)} patients are not dev patients, e.g. {outside[:3]}"
-        )
+    check_patients(predictions, split, setup, scored_part)
     thresholds = fit_thresholds(threshold_entries)
     check_stored_alarms(scored, thresholds)
     out: dict[str, Any] = {"setup": setup, "thresholds": {str(k): v for k, v in thresholds.items()}}
@@ -234,7 +272,7 @@ def analyse_setup(
     maps = None
     if calibrate:
         try:
-            maps = fit_maps(labels, predictions, split, setup, constants)
+            maps = platt_maps(labels, predictions, split, setup, constants)
         except PlattFitError as error:
             out["calibration"] = {"setup": setup, "platt": None, "platt_error": str(error)}
         else:
@@ -248,7 +286,8 @@ def analyse_setup(
                 }
                 maps = None
         if maps is not None:
-            out["calibration"] = calibration_record(setup, TRAINING_SIDE[setup], thresholds, maps)
+            side = TRAINING_SIDE[setup] if training_side is None else training_side
+            out["calibration"] = calibration_record(setup, side, thresholds, maps)
             check_alarms_unchanged(scored, with_display_probability(scored, maps), thresholds, maps)
         out["utility_calibration"] = _utility_calibration(
             predictions, scored, thresholds, targets, split, setup, utility_bins
@@ -261,16 +300,24 @@ def analyse_setup(
     run_settings = {**settings, "measures": use}
     shown = display_logit_predictions(scored, maps) if maps is not None else scored
     alerts = shown.assign(alarm=persistent_alerts(shown, **persistence).to_numpy())
+    points = {"persistence": alerts}
+    if fixed_trigger is not None:  # on the raw score, as the clinical rule reads it
+        points["fixed_trigger"] = scored.assign(
+            alarm=fixed_trigger_alarms(scored, at_least=fixed_trigger).to_numpy()
+        )
     out["measures"], out["burden"] = {}, {}
     for key, rows in log_keys(scored, setup, split).items():
         ids = set(scored.loc[rows, "patient_id"])
         own = labels[labels["patient_id"].isin(ids)]
         primary = measure_parts(own, shown[rows], constants, IDENTITY)
-        alert = measure_parts(own, alerts[rows], constants, IDENTITY)
+        secondary = {
+            name: measure_parts(own, table[rows], constants, IDENTITY)
+            for name, table in points.items()
+        }
         ci = bootstrap_measures(
             primary,
             run_settings,
-            secondary={"persistence": alert},
+            secondary=secondary,
             calibration_points=maps is not None,
         )
         if rank_measures:
@@ -283,9 +330,16 @@ def analyse_setup(
 
         out["burden"][key] = {
             "alarm": _burden(primary, shown[rows], own, constants, ci.get("nne")),
-            "persistence": _burden(
-                alert, alerts[rows], own, constants, ci["secondary"]["persistence"].get("nne")
-            ),
+            **{
+                name: _burden(
+                    secondary[name],
+                    table[rows],
+                    own,
+                    constants,
+                    ci["secondary"][name].get("nne"),
+                )
+                for name, table in points.items()
+            },
             "labs_per_patient_day_as_recorded": as_recorded_labs_per_patient_day(
                 cleaned[cleaned["patient_id"].isin(ids)], panels_config
             ),
@@ -495,7 +549,7 @@ def _demo_cards(
 # --- Figures --------------------------------------------------------------------------------------
 
 
-def _figures(out_dir: Path, source: Mapping[str, Any]) -> None:
+def calibration_figures(out_dir: Path, source: Mapping[str, Any]) -> None:
     import matplotlib
 
     matplotlib.use("Agg")  # files only, no window
@@ -542,7 +596,9 @@ def _figures(out_dir: Path, source: Mapping[str, Any]) -> None:
 # --- CLI ------------------------------------------------------------------------------------------
 
 
-def _tables(run_results: Mapping[str, Mapping[str, Any]]) -> tuple[pd.DataFrame, pd.DataFrame]:
+def calibration_tables(
+    run_results: Mapping[str, Mapping[str, Any]],
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Reliability and utility-calibration curves as long tables (source run)."""
     reliability, utility = [], []
     for result in run_results.values():
@@ -580,10 +636,10 @@ def _write_step1(partial: Path, results: Mapping[str, Mapping[str, Any]], source
         partial / "utility_calibration.json",
         {s: v["utility_calibration"] for s, v in source_results.items()},
     )
-    reliability, utility = _tables(source_results)
+    reliability, utility = calibration_tables(source_results)
     reliability.to_csv(partial / "reliability.csv", index=False)
     utility.to_csv(partial / "utility_calibration.csv", index=False)
-    _figures(partial, source_results)
+    calibration_figures(partial, source_results)
 
 
 def _write_cards(partial: Path, cards: Mapping[str, Any], setup: str) -> None:

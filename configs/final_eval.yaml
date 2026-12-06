@@ -86,3 +86,26 @@ operating_points:
   # score is >= 5, inclusive, unlike the tuned alarm score > threshold (ADR-0007). On the integer
   # NEWS score, >= 5 equals > 4. Applied to the saved scores of `run` only.
   news_trigger: {run: final-news, score_at_least: 5}
+
+# The test-side analysis (M8-1 slice 5), from the finished final run folders; nothing is refit,
+# tuned or loaded as a model. Fixed before the tag (sepsis.eval.final_report):
+#   uv run python -m sepsis.eval.final_report configs/final_eval.yaml
+# Writes experiments/runs/<id>/ (gitignored, via <id>.partial); analysis, no LOG row.
+report:
+  id: final-report
+  # Every bootstrap.measure but the rank measures on the display probability (its stored Platt
+  # map), the rank measures on the raw score; the persistence alert as a secondary point; burden,
+  # ICI / E50 / E90, reliability and utility calibration.
+  primary: final-b2-s0
+  # Utility and AUROC from scores.json; seed spread = max - min, beside the CIs, never mixed in.
+  seed_repeats: [final-b2-s0, final-b2-s1, final-b2-s2]
+  # The alarm measures (sepsis.eval.bootstrap.ALARM_MEASURES of bootstrap.measures) and the rank
+  # measures on the same draws; operating_points.news_trigger.run gets its fixed trigger too.
+  references: [final-b0, final-news]
+  paired_reference: final-b0       # paired primary - reference of bootstrap.paired
+  replay_none: final-r-none        # NONE on the primary run: utility and labs per patient-day
+  rank_measures: [auroc, auprc]    # on the raw scores (the run's own ranking, as the scorer's)
+  utility_bins: 20                 # utility calibration: equal-count bins, as configs/m82_dev.yaml
+  # Dev numbers beside the test numbers (descriptive): each run's `reference` run (scores.json),
+  # and this M8-2 dev analysis (measures.json) when it exists.
+  dev_measures: m82-dev
