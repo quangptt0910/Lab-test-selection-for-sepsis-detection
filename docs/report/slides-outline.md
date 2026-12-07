@@ -61,6 +61,14 @@ Same numbers as `docs/report/final-report.md`. Test numbers are from the one-tim
 **Figure:** `docs/experiments/figures/m6-plane.png`
 **Notes:** The plane shows utility against labs per patient-day per setup. The M6 check is not met: in B→A random drop scores highest, so points above AS_RECORDED there are not evidence for a useful policy.
 
+## 7b. Lab skip review (M9-1, dev)
+- BAND: skip the draws of an hour whose risk score is far from the threshold. It beats random skipping at equal labs in 3 of 4 setups at q 0.5 (+0.012 to +0.037 utility) [r-band-002].
+- BAND_LOW (skip only far below) has the best utility, but misses more critical results than random. STABLE (skip a lab predicted unchanged) misses 2.5–4× fewer critical results, but skips the most guideline-protected draws.
+- No skip rule tested is safe on both measures.
+
+**Figure:** `docs/experiments/figures/m91-plane.png`
+**Notes:** Done after the final evaluation; dev only, one seed per arm, risk model unchanged. The labs a skip rule saves are labs the risk model does not need, not labs the patient does not need, which is why utility alone cannot judge it. Details: `docs/experiments/m9-1-lab-skip.md`.
+
 ## 8. Final system and test headline
 - B2 (b2-001's config) refit on dev, labs as recorded.
 - Test utility: 0.347 [0.290, 0.400] / 0.300 [0.261, 0.337] / 0.414 [0.376, 0.455] / 0.383 [0.332, 0.433].
@@ -124,7 +132,7 @@ Same numbers as `docs/report/final-report.md`. Test numbers are from the one-tim
 
 ## 15. Limitations and next steps
 - No hospital C; no target-hospital recalibration; no usability test with people; no guideline layer (M7).
-- REDUCE is dev-only; B→A over-alarms; the ordering signal still enters through `hours_since_<panel>`.
+- REDUCE and the M9-1 skip rules are dev-only; B→A over-alarms; the ordering signal still enters through `hours_since_<panel>`.
 - Next: train without reliance on ordering (varied masking), a lab policy that transfers, M7 rules, and a clinician usability test.
 
 **Figure:** none.
