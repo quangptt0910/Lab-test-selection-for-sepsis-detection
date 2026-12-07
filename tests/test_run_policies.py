@@ -791,11 +791,24 @@ def test_a_reveal_without_its_draw_request_or_off_its_row_fails() -> None:
 
 
 def test_the_checked_policies_are_the_one_row_look_back_policies() -> None:
-    from sepsis.replay.reduce import BandSkipPolicy, KeepAllPolicy
+    from sepsis.replay.reduce import (
+        BandSkipPolicy,
+        KeepAllPolicy,
+        StableBandPolicy,
+        StablePolicy,
+    )
 
-    assert set(cli.ONE_ROW) == {"KEEP_ALL", "RANDOM_DROP", "REDUCE", "BAND_SKIP"}
+    assert set(cli.ONE_ROW) == {
+        "KEEP_ALL",
+        "RANDOM_DROP",
+        "REDUCE",
+        "BAND_SKIP",
+        "STABLE",
+        "STABLE_BAND",
+    }
     assert KeepAllPolicy.lookback_rows == RandomDropPolicy.lookback_rows == 1
     assert ReducePolicy.lookback_rows == BandSkipPolicy.lookback_rows == 1
+    assert StablePolicy.lookback_rows == StableBandPolicy.lookback_rows == 1
 
 
 def test_a_random_drop_that_reveals_a_dropped_draw_fails_the_hard_check(

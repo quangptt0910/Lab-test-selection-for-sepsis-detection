@@ -8,6 +8,7 @@
     .\scripts\run_m91.ps1 -Batch band          # Tier 1: the 3 BAND_SKIP replays, 3 at a time
     .\scripts\run_m91.ps1 -Batch band -Jobs 2  # at most 2 at once
     .\scripts\run_m91.ps1 -Batch band_low      # the one-sided BAND_SKIP replays (side: low)
+    .\scripts\run_m91.ps1 -Batch stable -Jobs 4 # Tier 2: STABLE q 0.25/0.5/0.75 and STABLE_BAND
     .\scripts\run_m91.ps1 -Status              # per config: done / running / failed / not started
 
   Each config runs as its own process, `uv run python -m sepsis.replay.run_policies <config>`,
@@ -35,6 +36,12 @@ $Batches = [ordered]@{
         'configs/replay_band_low_025.yaml',
         'configs/replay_band_low_050.yaml',
         'configs/replay_band_low_075.yaml'
+    )
+    stable = @(
+        'configs/replay_stable_025.yaml',
+        'configs/replay_stable_050.yaml',
+        'configs/replay_stable_075.yaml',
+        'configs/replay_stable_band_050.yaml'
     )
 }
 

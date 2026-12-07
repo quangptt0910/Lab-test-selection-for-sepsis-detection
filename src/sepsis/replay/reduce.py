@@ -19,6 +19,10 @@ request of the same panel. That is the definition of keep and drop (ADR-0012), n
   else none: the fit's frozen threshold and a delta from the training side's out-of-fold scores.
   With `side="low"` it keeps them iff threshold - score_t <= delta: only draws clearly below the
   threshold are skipped, never those of an alarmed or near-alarm patient.
+- STABLE (M9-1 Tier 2, ADR-0014) skips each drawn panel P on its own iff P_P(stable | x_t) > cut
+  (strict, so ties and a NaN keep), with per-panel stability classifiers and one cut per fit from
+  the training side (`sepsis.replay.stability_fit`). STABLE_BAND skips a drawn panel only if it is
+  that stable AND its row is outside BAND_SKIP's band (same `side` and delta rule).
 """
 
 from __future__ import annotations
@@ -37,6 +41,10 @@ from sepsis.replay.baselines import drawn_panels
 
 class VoiModel(Protocol):
     def voi(self, X: pd.DataFrame) -> np.ndarray: ...
+
+
+class StabilityModel(Protocol):
+    def p_stable(self, X: pd.DataFrame) -> np.ndarray: ...
 
 
 def kept_panels(
@@ -203,8 +211,94 @@ class ReducePolicy(_DrawPolicy):
         }
 
 
+class StablePolicy(_DrawPolicy):
+    """Skips a drawn panel P iff its P_P(stable) at the Step's feature row is above the cut.
+
+    Each drawn panel on its own; strict, so a probability at the cut (or NaN) keeps the draw. The
+    cut is one per fit, across panels (`sepsis.replay.stability_fit.cut_for_skip_share`)."""
+
+    name = "STABLE"
+
+    def __init__(
+        self,
+        models: Mapping[str, StabilityModel],
+        *,
+        cut: float,
+        feature_columns: Sequence[str],
+        panels_config: Mapping[str, Any],
+    ) -> None:
+        if set(models) != set(PANEL_NAMES):
+            raise ValueError(f"models must name exactly the panels {list(PANEL_NAMES)}")
+        if isinstance(cut, bool) or not isinstance(cut, int | float) or np.isnan(cut):
+            raise ValueError(f"the cut must be a number, got {cut!r}")
+        super().__init__(panels_config)
+        self.models = dict(models)
+        self.cut = float(cut)
+        self.feature_columns = list(feature_columns)
+        self.decided: list[tuple[str, int, str, float]] = []
+
+    def stable_panels(
+        self, step: Step, drawn: dict[str, frozenset[str]]
+    ) -> dict[str, frozenset[str]]:
+        """Per patient, the drawn panels whose P(stable) is above the cut."""
+        rows = step.features.set_index("patient_id")
+        stable: dict[str, set[str]] = {pid: set() for pid in drawn}
+        for panel in PANEL_NAMES:
+            pids = [pid for pid, panels in drawn.items() if panel in panels]
+            if not pids:
+                continue
+            X = rows.loc[pids, self.feature_columns].reset_index(drop=True)
+            p = np.asarray(self.models[panel].p_stable(X), dtype=float)
+            for pid, value in zip(pids, p, strict=True):
+                self.decided.append((pid, int(step.t), panel, float(value)))
+                if value > self.cut:
+                    stable[pid].add(panel)
+        return {pid: frozenset(panels) for pid, panels in stable.items()}
+
+    def keep(self, step: Step, drawn: dict[str, frozenset[str]]) -> dict[str, frozenset[str]]:
+        stable = self.stable_panels(step, drawn)
+        return {pid: panels - stable[pid] for pid, panels in drawn.items()}
+
+
+class StableBandPolicy(StablePolicy):
+    """Skips a drawn panel only if STABLE would skip it AND BAND_SKIP would skip its row."""
+
+    name = "STABLE_BAND"
+
+    def __init__(
+        self,
+        models: Mapping[str, StabilityModel],
+        *,
+        cut: float,
+        feature_columns: Sequence[str],
+        threshold: float,
+        delta: float,
+        panels_config: Mapping[str, Any],
+        side: str = "both",
+    ) -> None:
+        super().__init__(
+            models, cut=cut, feature_columns=feature_columns, panels_config=panels_config
+        )
+        self.band = BandSkipPolicy(threshold, delta, panels_config, side=side)
+
+    def keep(self, step: Step, drawn: dict[str, frozenset[str]]) -> dict[str, frozenset[str]]:
+        inside = self.band.keep(step, drawn)  # the rows inside the band keep every drawn panel
+        stable = self.stable_panels(step, drawn)
+        return {
+            pid: panels if pid in inside else panels - stable[pid] for pid, panels in drawn.items()
+        }
+
+
 # Every policy of this module (one-row look-back at the draws): their requests rebuild their view,
 # which the skip-safety measures read (`sepsis.replay.clinical`).
 REDUCTION_POLICIES = tuple(
-    p.name for p in (KeepAllPolicy, RandomDropPolicy, BandSkipPolicy, ReducePolicy)
+    p.name
+    for p in (
+        KeepAllPolicy,
+        RandomDropPolicy,
+        BandSkipPolicy,
+        ReducePolicy,
+        StablePolicy,
+        StableBandPolicy,
+    )
 )
