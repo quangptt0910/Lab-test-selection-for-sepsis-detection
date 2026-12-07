@@ -29,10 +29,12 @@ strict rule drops at λ. KEEP_ALL is part of the hard check: it must predict exa
 source run and every one of its requests must reveal something. And for all three, every revealed
 value must be a requested draw at its own row (`draw_reveal_check`): a dropped draw stays hidden.
 
-BAND_SKIP (M9-1, ADR-0014) needs a `band` block with only its `drop_share` q. At a draw row it keeps
-every drawn panel iff |score - threshold| <= δ, with the fit's frozen threshold; δ per fit is the
-(1 - q)-quantile of |score - threshold| over the fit's training draw rows (a draw of any panel in
-the cleaned record), from the source run's stored out-of-fold scores (mix: that outer fold's rows
+BAND_SKIP (M9-1, ADR-0014) needs a `band` block with its `drop_share` q and an optional `side`
+(`both`, the default, or `low`). At a draw row it keeps every drawn panel iff
+|score - threshold| <= δ (`low`: iff threshold - score <= δ, so only draws clearly below the
+threshold are skipped), with the fit's frozen threshold; δ per fit is the (1 - q)-quantile of
+that distance over the fit's training draw rows (a draw of any panel in the cleaned record,
+clipped at 0), from the source run's stored out-of-fold scores (mix: that outer fold's rows
 only). `band_check.json` records δ and the training skip share per fit and the realised share of
 skipped draw rows per scored part. Every reduction run's `scores.json` also carries the skip
 safety (`sepsis.replay.clinical.skip_safety`: critical results missed, guideline-protected skips).
@@ -99,7 +101,13 @@ from sepsis.replay.baselines import AsRecordedPolicy, drawn_panels
 from sepsis.replay.clinical import load_skip_safety
 from sepsis.replay.engine import ReplayResult
 from sepsis.replay.models import ReplayModel, replay_models, replay_setup, score_replay
-from sepsis.replay.reduce import BandSkipPolicy, KeepAllPolicy, RandomDropPolicy, ReducePolicy
+from sepsis.replay.reduce import (
+    BAND_SIDES,
+    BandSkipPolicy,
+    KeepAllPolicy,
+    RandomDropPolicy,
+    ReducePolicy,
+)
 from sepsis.replay.reveal import REVEALED
 from sepsis.replay.voi_fit import (
     VoiPolicyConfig,
@@ -132,7 +140,7 @@ LAMBDA_KEYS = ("lambda", "lambda_quantile")
 REDUCE, RANDOM_DROP = "REDUCE", "RANDOM_DROP"  # need the `reduce` block (ADR-0012)
 REDUCE_KEYS = {"targets_config", "policy_config", "drop_share", "seed"}
 BAND = "BAND_SKIP"  # needs the `band` block (M9-1, ADR-0014)
-BAND_KEYS = {"drop_share"}
+BAND_KEYS = {"drop_share"}  # required; `side` is optional (BAND_SIDES, default "both")
 # Policies that reveal with a look-back of 1 row (`lookback_rows`, ADR-0012): every reveal must be
 # a requested draw at its own row (`draw_reveal_check`), and their scores carry the skip safety.
 ONE_ROW = ("KEEP_ALL", RANDOM_DROP, REDUCE, BAND)
@@ -207,11 +215,18 @@ def _check_reduce_block(block: Any, path: Path) -> None:
 
 
 def _check_band_block(block: Any, path: Path) -> None:
-    if not isinstance(block, dict) or set(block) != BAND_KEYS:
-        raise ValueError(f"{path}: band needs exactly the keys {sorted(BAND_KEYS)}")
+    if not isinstance(block, dict) or not BAND_KEYS <= set(block) <= BAND_KEYS | {"side"}:
+        raise ValueError(f"{path}: band needs the keys {sorted(BAND_KEYS)} and optionally side")
     q = block["drop_share"]
     if isinstance(q, bool) or not isinstance(q, int | float) or not 0 < q < 1:
         raise ValueError(f"{path}: band.drop_share must be in (0, 1), got {q!r}")
+    if block.get("side", "both") not in BAND_SIDES:
+        raise ValueError(f"{path}: band.side must be one of {BAND_SIDES}, got {block['side']!r}")
+
+
+def band_side(block: Mapping[str, Any]) -> str:
+    """The side of a checked `band` block: `both` unless it names `low`."""
+    return str(block.get("side", "both"))
 
 
 def reduce_models_config(block: Mapping[str, Any]) -> VoiPolicyConfig:
@@ -510,10 +525,12 @@ def band_policy_factory(
     drop_share: float,
     panels: Mapping[str, Any],
     checks: list[dict[str, Any]],
+    side: str = "both",
 ) -> Callable[[ReplayModel], BandSkipPolicy]:
     """BAND_SKIP per fit (M9-1, ADR-0014): δ from the fit's training side only.
 
-    The distances are |out-of-fold score - the fit's frozen threshold| at the fit's training draw
+    The distances (`side`, `band_distance`) of the out-of-fold score from the fit's frozen
+    threshold at the fit's training draw
     rows, from the source run's stored `<setup>/predictions.parquet` (`kind == 'oof'`; mix: the
     rows of the fit's outer fold, its inner CV over that fold's training side), as the threshold
     itself was tuned. `draw_rows` may hold every dev patient's draw rows; only the fit's
@@ -524,12 +541,17 @@ def band_policy_factory(
         trained = set(item.trained_ids)
         mine = {key for key in draw_rows if key[0] in trained}
         distances = band_training_distances(
-            stored, mine, item.threshold, outer_fold=item.outer_fold, trained_ids=trained
+            stored,
+            mine,
+            item.threshold,
+            outer_fold=item.outer_fold,
+            trained_ids=trained,
+            side=side,
         )
         delta = delta_for_skip_share(distances, drop_share)
         skip = band_train_skip_share(distances, delta)
         print(
-            f"[replay] {item.setup} outer {item.outer_fold}: band delta {delta:.6g}, "
+            f"[replay] {item.setup} outer {item.outer_fold}: band delta {delta:.6g} ({side}), "
             f"training skip share {skip:.3f}",
             flush=True,
         )
@@ -539,12 +561,13 @@ def band_policy_factory(
                 "outer_fold": item.outer_fold,
                 "threshold": item.threshold,
                 "drop_share": drop_share,
+                "side": side,
                 "delta": delta,
                 "train_draw_rows": len(distances),
                 "train_skip_share": skip,
             }
         )
-        return BandSkipPolicy(item.threshold, delta, panels)
+        return BandSkipPolicy(item.threshold, delta, panels, side=side)
 
     return build
 
@@ -764,6 +787,7 @@ def main(
                     float(cfg["band"]["drop_share"]),
                     panels,
                     band_checks,
+                    side=band_side(cfg["band"]),
                 )
             else:
                 policy = POLICIES[name](panels)

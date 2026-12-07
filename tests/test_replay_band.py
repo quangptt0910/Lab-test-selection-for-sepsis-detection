@@ -248,3 +248,46 @@ def test_a_training_draw_row_without_an_oof_score_is_refused() -> None:
         band_training_distances(
             _predictions(), DRAW_ROWS | {("B_2", 5)}, 0.5, outer_fold=0, trained_ids={"A_1", "B_2"}
         )
+
+
+# --- The one-sided band (side: low): skip only draws clearly below the threshold ------------------
+
+
+def test_the_low_band_skips_only_far_below_and_keeps_everything_above() -> None:
+    policy = BandSkipPolicy(threshold=0.5, delta=0.25, panels_config=PANELS, side="low")
+    policy.bind(_all_drawn(4))
+    # threshold - score: -0.25 (above, kept), 0.25 (edge, kept), -0.5 (above, kept), 0, 1.0 (skip)
+    step = _scored(_step(4, IDS), [0.75, 0.25, 1.0, 0.5, -0.5])
+    assert set(policy.decide(step)) == {"p000000", "p000001", "p000002", "p000003"}
+
+
+def test_a_far_above_score_is_skipped_by_the_two_sided_band_and_kept_by_the_low_band() -> None:
+    both = BandSkipPolicy(0.5, 0.1, PANELS)
+    low = BandSkipPolicy(0.5, 0.1, PANELS, side="low")
+    for p in (both, low):
+        p.bind(_all_drawn(1))
+    step = _scored(_step(1, IDS[:1]), [9.0])
+    assert both.decide(step) == {}
+    assert set(low.decide(step)) == {"p000000"}
+
+
+def test_an_unknown_band_side_is_refused() -> None:
+    with pytest.raises(ValueError, match="side"):
+        BandSkipPolicy(0.5, 0.1, PANELS, side="high")
+
+
+def test_the_low_training_distances_are_signed_threshold_minus_score() -> None:
+    d = band_training_distances(
+        _predictions(), DRAW_ROWS, 0.5, outer_fold=0, trained_ids={"A_1", "B_2"}, side="low"
+    )
+    # A_1 rows 0, 2 (0.9, 0.6) and B_2 row 1 (0.4): 0.5 - score
+    assert sorted(np.round(d, 12)) == [-0.4, -0.1, 0.1]
+
+
+def test_delta_is_never_below_zero_so_no_draw_at_or_above_the_threshold_is_skipped() -> None:
+    # most training draw rows are above the threshold: the 0.25-quantile of the signed distances is
+    # below 0, so δ is clipped to 0 and fewer than q are skipped
+    d = np.array([-3.0, -2.0, -1.0, 0.5])
+    delta = delta_for_skip_share(d, 0.75)
+    assert delta == 0.0
+    assert band_train_skip_share(d, delta) == 0.25

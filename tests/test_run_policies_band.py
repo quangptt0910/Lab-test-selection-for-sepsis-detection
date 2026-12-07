@@ -41,6 +41,26 @@ def test_a_band_share_outside_zero_to_one_is_refused(q) -> None:
         cli.check_replay_config(_band_config(q), Path("x.yaml"))
 
 
+def test_a_band_side_is_optional_and_only_both_or_low() -> None:
+    cfg = cli.check_replay_config(_band_config(0.5), Path("x.yaml"))
+    assert cli.band_side(cfg["band"]) == "both"
+    body = _band_config(0.5)
+    body["band"]["side"] = "low"
+    assert cli.band_side(cli.check_replay_config(body, Path("x.yaml"))["band"]) == "low"
+    body["band"]["side"] = "high"
+    with pytest.raises(ValueError, match="band.side"):
+        cli.check_replay_config(body, Path("x.yaml"))
+
+
+def test_the_low_band_factory_reads_signed_distances(tmp_path) -> None:
+    source = _stored(tmp_path)
+    build = cli.band_policy_factory(source, "mix", DRAW_ROWS, 0.5, PANELS, [], side="low")
+    fold0 = ReplayModel("mix", 0, None, 0.5, ("A_1", "B_2"), ("A_3",))  # type: ignore[arg-type]
+    p0 = build(fold0)
+    # fold 0 signed distances 0.5 - score: A_1 -0.4, 0.3; B_2 0.0, 0.5 -> 0.5-quantile 0.15
+    assert p0.side == "low" and p0.delta == pytest.approx(0.15)
+
+
 def test_the_band_block_comes_exactly_with_band_skip() -> None:
     with pytest.raises(ValueError, match="band"):  # BAND_SKIP without its block
         body = _band_config()
@@ -64,6 +84,17 @@ def test_the_three_band_configs_load(name, q, run_id) -> None:
     assert cfg["source_run"] == "b2-001"
     assert cfg["policies"] == {"BAND_SKIP": run_id}
     assert cfg["band"]["drop_share"] == q
+
+
+@pytest.mark.parametrize(
+    ("name", "q", "run_id"),
+    [("025", 0.25, "r-band-004"), ("050", 0.5, "r-band-005"), ("075", 0.75, "r-band-006")],
+)
+def test_the_three_low_band_configs_load(name, q, run_id) -> None:
+    cfg = cli.load_replay_config(Path(f"configs/replay_band_low_{name}.yaml"))
+    assert cfg["source_run"] == "b2-001"
+    assert cfg["policies"] == {"BAND_SKIP": run_id}
+    assert cfg["band"] == {"drop_share": q, "side": "low"}
 
 
 def _stored(tmp_path: Path) -> Path:

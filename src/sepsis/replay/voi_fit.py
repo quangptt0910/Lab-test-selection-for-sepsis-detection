@@ -22,6 +22,7 @@ import pandas as pd
 
 from sepsis.action.voi import PanelVoi, SignSplitVoi, fit_panel_voi, fit_sign_split_voi
 from sepsis.data.panels import PANEL_NAMES
+from sepsis.replay.reduce import band_distance
 from sepsis.risk.gbm import REFUSED_PARAMS
 
 CONFIG_KEYS = {
@@ -284,7 +285,9 @@ def delta_for_skip_share(distances: np.ndarray, q: float) -> float:
     The sibling of `lambda_for_drop_share` in the other direction: REDUCE drops what is at or
     below its λ, BAND_SKIP skips what is strictly above its δ, so ties at δ are kept and the
     training skip share is at most q (`band_train_skip_share`). A NaN distance is skipped.
-    q = 0 gives an infinite band (keep every draw, like KEEP_ALL)."""
+    q = 0 gives an infinite band (keep every draw, like KEEP_ALL). δ is never below 0: with the
+    signed distances of the one-sided band, a quantile below 0 would skip draws above the
+    threshold, so it is clipped and fewer than q are skipped."""
     if isinstance(q, bool) or not isinstance(q, int | float) or not 0 <= q < 1:
         raise ValueError(f"the skip share must be in [0, 1), got {q!r}")
     d = np.asarray(distances, dtype=float)
@@ -293,7 +296,7 @@ def delta_for_skip_share(distances: np.ndarray, q: float) -> float:
         raise ValueError("no finite distance at any training draw row; δ cannot be set")
     if q == 0:
         return math.inf
-    return float(np.quantile(d, 1 - q))
+    return max(0.0, float(np.quantile(d, 1 - q)))
 
 
 def band_train_skip_share(distances: np.ndarray, delta: float) -> float:
@@ -313,8 +316,10 @@ def band_training_distances(
     *,
     outer_fold: int | None,
     trained_ids: Collection[str],
+    side: str = "both",
 ) -> np.ndarray:
-    """|score - threshold| at the training side's draw rows of one fit (M9-1, ADR-0014).
+    """|score - threshold| at the training side's draw rows of one fit (M9-1, ADR-0014); with
+    `side="low"` the signed threshold - score (`sepsis.replay.reduce.band_distance`).
 
     `predictions`: a source run's stored `<setup>/predictions.parquet` (`kind` oof | scored).
     Only its out-of-fold rows are read, and for mix only those of `outer_fold` (that outer fold's
@@ -342,7 +347,8 @@ def band_training_distances(
     missing = [key for key in mine if key not in score]
     if missing:
         raise ValueError(f"no out-of-fold score at training draw rows {missing[:3]}")
-    return np.abs(np.array([score[key] for key in mine], dtype=float) - float(threshold))
+    oof = np.array([score[key] for key in mine], dtype=float)
+    return band_distance(oof, float(threshold), side)
 
 
 def learnability(

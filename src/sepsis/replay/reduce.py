@@ -17,6 +17,8 @@ request of the same panel. That is the definition of keep and drop (ADR-0012), n
   draw targets of the training side (`sepsis.replay.voi_fit`) and x_t the Step's feature row.
 - BAND_SKIP (M9-1, ADR-0014) keeps every panel drawn at row t iff |score_t - threshold| <= delta,
   else none: the fit's frozen threshold and a delta from the training side's out-of-fold scores.
+  With `side="low"` it keeps them iff threshold - score_t <= delta: only draws clearly below the
+  threshold are skipped, never those of an alarmed or near-alarm patient.
 """
 
 from __future__ import annotations
@@ -113,29 +115,53 @@ class RandomDropPolicy(_DrawPolicy):
         }
 
 
+BAND_SIDES = ("both", "low")
+
+
+def band_distance(scores: Any, threshold: float, side: str) -> Any:
+    """BAND_SKIP's distance of a score from the threshold: |score - threshold| (`both`) or the
+    signed threshold - score (`low`, below 0 above the threshold). Skipped iff above δ."""
+    if side == "both":
+        return abs(scores - threshold)
+    if side == "low":
+        return threshold - scores
+    raise ValueError(f"the band side must be one of {BAND_SIDES}, got {side!r}")
+
+
 class BandSkipPolicy(_DrawPolicy):
     """Keeps every panel drawn at row t iff the risk is near the frozen threshold, else none.
 
     Keep iff |score_t - threshold| <= delta (ties kept, so a score exactly at the threshold is
     always kept). The decision is per patient-hour: all drawn panels together (ADR-0014). `delta`
     is fitted per fit on the training side (`sepsis.replay.voi_fit.delta_for_skip_share`); an
-    infinite band keeps every draw, like KEEP_ALL."""
+    infinite band keeps every draw, like KEEP_ALL.
+
+    `side="low"` (one-sided): keep iff threshold - score_t <= delta, so every draw at or above
+    threshold - delta is kept and only clearly low-risk draws are skipped (`BAND_SIDES`)."""
 
     name = "BAND_SKIP"
 
-    def __init__(self, threshold: float, delta: float, panels_config: Mapping[str, Any]) -> None:
+    def __init__(
+        self,
+        threshold: float,
+        delta: float,
+        panels_config: Mapping[str, Any],
+        side: str = "both",
+    ) -> None:
+        if side not in BAND_SIDES:
+            raise ValueError(f"the band side must be one of {BAND_SIDES}, got {side!r}")
         if isinstance(threshold, bool) or not np.isfinite(threshold):
             raise ValueError(f"the threshold must be a finite number, got {threshold!r}")
         if isinstance(delta, bool) or np.isnan(delta) or delta < 0:
             raise ValueError(f"the band delta must be a number >= 0, got {delta!r}")
         super().__init__(panels_config)
-        self.threshold, self.delta = float(threshold), float(delta)
+        self.threshold, self.delta, self.side = float(threshold), float(delta), side
 
     def keep(self, step: Step, drawn: dict[str, frozenset[str]]) -> dict[str, frozenset[str]]:
         scores = step.scores.loc[list(drawn)].astype(float)
         if scores.isna().any():
             raise ValueError(f"no risk score at a draw row: {list(scores[scores.isna()].index)}")
-        inside = (scores - self.threshold).abs() <= self.delta
+        inside = band_distance(scores, self.threshold, self.side) <= self.delta
         return {pid: panels for pid, panels in drawn.items() if inside[pid]}
 
 

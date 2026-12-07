@@ -7,6 +7,7 @@
   From the repo root, in a plain PowerShell:
     .\scripts\run_m91.ps1 -Batch band          # Tier 1: the 3 BAND_SKIP replays, 3 at a time
     .\scripts\run_m91.ps1 -Batch band -Jobs 2  # at most 2 at once
+    .\scripts\run_m91.ps1 -Batch band_low      # the one-sided BAND_SKIP replays (side: low)
     .\scripts\run_m91.ps1 -Status              # per config: done / running / failed / not started
 
   Each config runs as its own process, `uv run python -m sepsis.replay.run_policies <config>`,
@@ -29,6 +30,11 @@ $Batches = [ordered]@{
         'configs/replay_band_025.yaml',
         'configs/replay_band_050.yaml',
         'configs/replay_band_075.yaml'
+    )
+    band_low = @(
+        'configs/replay_band_low_025.yaml',
+        'configs/replay_band_low_050.yaml',
+        'configs/replay_band_low_075.yaml'
     )
 }
 
