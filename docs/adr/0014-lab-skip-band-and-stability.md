@@ -39,3 +39,4 @@ A narrower action is still useful: at each panel the clinicians ordered, say whe
 - STABLE learns against the previous recorded value but is applied against the last revealed one. This train/apply mismatch is reported, not hidden.
 - `hours_since_<panel>` still carries the ordering pattern into the risk model. Rerunning on b2-006 is future work.
 - The guideline layer gets a measured presence (never-skip rules as a safety check), not the full M7 layer.
+- Outcome on dev (2026-12-08): BAND passes the success rule in 3 of 4 setups; BAND_LOW, STABLE and STABLE_BAND do not. EDC (screen `edc-001`) passes the §5 gate in 1 of 4 setups, so it gets no replay (`docs/experiments/m9-1-lab-skip.md` §3, §8).

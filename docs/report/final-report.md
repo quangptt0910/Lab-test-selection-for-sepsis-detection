@@ -175,6 +175,8 @@ The stability classifiers rank well on the eval side (AUROC 0.70–0.97 per pane
 
 **Reading.** The distance of the risk score from its threshold, one number per hour with no model of the lab, beats random skipping where the VoI models of M6 did not. The labs it saves are labs the risk model does not need, not labs the patient does not need: no arm is safe on both measures. BAND_LOW avoids guideline-protected draws and skips critical results; STABLE does the opposite. The never-skip rules are measured, not enforced, and were drafted for this review.
 
+**Expected decision change (EDC), offline screen.** EDC forecasts the lab's value and counts how often a plausible value would flip the next-hour alarm. It ranks next-hour flips far better than BAND (AUTOC 0.14–0.16 against 0.03–0.05), but not the 12-hour utility gain: it passed the pre-registered gate in 1 of 4 setups (2 needed), so it was not replayed (`m9-1-lab-skip.md` §8). BAND remains the skip rule.
+
 ## 5. Final evaluation on test
 
 **Frozen system** (`docs/plans/m8-1-final-evaluation.md`): b2-001's config (seed 0), refit on all of each setup's dev training side. The threshold and the Platt map come from training-side out-of-fold scores. Mix is one pooled model with one threshold for both hospitals. Lab policy: AS_RECORDED. CIs are 95% percentiles over 2000 patient resamples, stratified by septic. Every measure and every paired difference uses the same draws.

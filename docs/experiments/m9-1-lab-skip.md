@@ -148,5 +148,27 @@ What the models show:
 - The never-skip rules are measured, not enforced, and are drafts. The lactate ≥ 4 mmol/L critical cut-off still lacks a verified quote. Enforcing the rules inside STABLE (skip only stable draws that no rule protects) is the combination §4 points to. It needs a new plan, because nothing is tuned after a run.
 - δ and the stability cut do not transfer between hospitals; a cut on the eval side's own draws would leak.
 - `hours_since_<panel>` still carries the clinicians' ordering pattern into the risk model (ADR-0014). The policies were run on b2-001 only.
-- Tier 3 (the expected decision change screen) was not run.
+- Tier 3 (the expected decision change screen) ran as a minimal offline screen: no-go (§8).
 - Dev only. Whether to replay any lab policy on the test parts is a separate decision; the final evaluation (M8-1) evaluated the risk model only.
+
+## 8. Tier 3: minimal EDC screen (offline, dev training side)
+**EDC** (expected decision change) of a draw: the share of K = 10 plausible values of the lab whose alarm at t + 1 differs from the alarm without the draw. The values are a LightGBM forecast of the lab from the view before the draw, plus an out-of-fold residual from the training folds. Each draw is rescored with the out-of-fold refit of b2-001 and its frozen threshold. About 14,000 draws per fit (2,000 per panel), 7 fits, training side only. No replay, no LOG row.
+
+`uv run python -m sepsis.replay.edc_screen configs/edc_screen.yaml` (screen `edc-001`, clean tree, about 45 min). Gate fixed before the run (ADR-0014 §5 plus the plan): in at least 2 of 4 setups, the lower 95% CI bound of EDC's AUTOC against `gain_h12` is above 0 **and** that of the paired EDC − BAND difference is above 0. A mix setup passes when both hold in at least 3 of its 5 outer folds.
+
+**Verdict: no-go, 1 of 4 setups** (`summary.json`: `go: false`).
+
+| AUTOC against `gain_h12` | EDC | BAND | EDC − BAND | Pass |
+|---|---|---|---|---|
+| A→B | 0.007 [−0.008, 0.021] | 0.012 [0.002, 0.021] | −0.005 [−0.018, 0.008] | no |
+| B→A | 0.029 [0.010, 0.048] | 0.009 [0.001, 0.018] | +0.020 [0.003, 0.036] | yes |
+| mix→A (mean of 5 folds; folds with lower bound > 0) | 0.017 (2) | 0.010 (2) | 0.007 (0) | no |
+| mix→B | 0.020 (2) | 0.004 (0) | 0.016 (1) | no |
+
+STABLE's AUTOC against `gain_h12` is about 0 in every setup.
+
+**Against the next-row flip** (`flip_t1`, reported, not gated), EDC is strong: AUTOC 0.14–0.16 in every setup, against 0.03–0.05 for BAND and about 0 for STABLE. The EDC − BAND difference is above 0 in every setup and every mix fold.
+
+**Forecaster quality.** Only 0.51–0.75 of recorded values fall inside the 10–90% sample interval (0.80 expected), so the samples are too narrow and EDC likely understates how often a lab could flip the alarm.
+
+**Reading.** EDC predicts which skipped draw changes the decision at the next hour, but that signal fades over the 12-hour keep gain, the same sparse target that limited the M6 VoI models. It does not replace BAND, which stays the kept skip rule. Changing the gate or the truth after the run would be tuning, so the verdict stands. EDC remains a candidate for a forward-looking hint on the lab card ("this lab would change the alarm now"), which is a display, not a skip rule.
