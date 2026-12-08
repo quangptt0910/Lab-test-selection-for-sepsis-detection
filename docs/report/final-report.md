@@ -145,7 +145,7 @@ The M6-2 report (§8) called the check "partly met". M6-3 revised that to "not m
 
 ### 4.5 Lab skip review after the final evaluation (M9-1, dev)
 
-After the final evaluation, M9-1 tried cheaper skip signals in the same reduction framing: at each clinician draw, keep or skip (`docs/experiments/m9-1-lab-skip.md`, ADR-0014 proposed, plan `docs/plans/m9-1-lab-skip.md`). The risk model and its thresholds are unchanged (b2-001), so §5 still stands. Dev only, one seed per arm.
+After the final evaluation, M9-1 tried cheaper skip signals in the same reduction framing: at each clinician draw, keep or skip (`docs/experiments/m9-1-lab-skip.md`, ADR-0014 accepted, plan `docs/plans/m9-1-lab-skip.md`). The risk model and its thresholds are unchanged (b2-001), so §5 still stands. Dev only, one seed per arm.
 
 - **BAND** skips every panel drawn at an hour whose risk score is far from the frozen threshold (two-sided; **BAND_LOW**: only far below it).
 - **STABLE** skips a panel that a per-panel LightGBM classifier expects to be unchanged from its last value. **STABLE_BAND** needs both.

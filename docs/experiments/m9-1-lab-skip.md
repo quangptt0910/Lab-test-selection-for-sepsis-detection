@@ -13,7 +13,7 @@
 - Source run b2-001 (B2 LightGBM): its models and frozen thresholds; the risk model is unchanged.
 - One seed per arm; RANDOM_DROP has three at q 0.5. The keep margin is RANDOM's seed spread at q 0.5.
 - The safety measures read the record and labels; they never feed a policy. The never-skip rules and the critical cut-offs are drafts (§5).
-- Design: ADR-0014 (proposed). Plan: `docs/plans/m9-1-lab-skip.md`.
+- Design: ADR-0014 (accepted). Plan: `docs/plans/m9-1-lab-skip.md`.
 
 ## 1. Runs
 `uv run python -m sepsis.replay.run_policies configs/<config>.yaml`, one LOG row per run. BAND and BAND_LOW were run three at a time, STABLE one at a time (`scripts/run_m91.ps1 -Batch stable -Jobs 1`): four parallel STABLE runs ran out of memory on a 16 GB machine and wrote nothing.

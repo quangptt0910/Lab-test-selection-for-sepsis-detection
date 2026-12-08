@@ -1,6 +1,6 @@
 # ADR-0014: Lab skip review: band rule, stability predictor, guideline and safety measures
 
-Status: proposed (draft, M9-1). Builds on ADR-0012 (the reduction framing) and ADR-0003 (rule format). Plan: `docs/plans/m9-1-lab-skip.md`.
+Status: accepted (2026-12-08, M9-1: BAND kept on dev; STABLE, STABLE_BAND and EDC recorded as not kept). Builds on ADR-0012 (the reduction framing) and ADR-0003 (rule format). Plan: `docs/plans/m9-1-lab-skip.md`.
 
 ## Context
 The action models of M6 learned the value of a lab from its effect on the alarm over 12 hours (ADR-0010, ADR-0011, ADR-0012). That target is non-zero for only 2–27% of draws. Neither the VoI policy nor REDUCE beat random dropping in at least 2 of 4 setups, and none was frozen, so the final system had no action part.
