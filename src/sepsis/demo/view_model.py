@@ -65,7 +65,7 @@ VITAL_NAMES = {
 }
 NAMES = {
     "ICULOS": "Hours in ICU",
-    "HospAdmTime": "Hours from hospital to ICU admission",
+    "HospAdmTime": "Hospital-to-ICU time (h, negative = before ICU)",
     "Age": "Age",
     "Gender": "Sex",
     "Unit1": "Medical ICU",
@@ -207,3 +207,18 @@ def voi_bars(
         price = lam * float(cost)
         out.append((panel, value, price, bool(value > price)))
     return out
+
+
+def vital_axis(
+    values: Sequence[float], *, low: float | None, high: float | None, pad_share: float
+) -> tuple[float, float] | None:
+    """The y-axis (min, max) of a vital chart: spans the finite values and the normal range's
+    bounds, padded by `pad_share` of that span on each side. None when there is nothing to show."""
+    points = [float(v) for v in values if v is not None and np.isfinite(v)]
+    points += [float(b) for b in (low, high) if b is not None]
+    if not points:
+        return None
+    lo, hi = min(points), max(points)
+    span = hi - lo if hi > lo else max(abs(hi), 1.0)
+    pad = pad_share * span
+    return (round(lo - pad, 6), round(hi + pad, 6))

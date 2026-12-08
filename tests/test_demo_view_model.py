@@ -12,6 +12,7 @@ from sepsis.demo.view_model import (
     risk_band,
     risk_index,
     trend,
+    vital_axis,
     voi_bars,
     ward_rows,
 )
@@ -184,3 +185,25 @@ def test_voi_bars_price_each_panel_at_lambda_times_cost() -> None:
     row = pd.Series({"voi_LACTATE": 0.004, "voi_CBC": -0.001})
     bars = voi_bars(row, lam=0.002, costs={"LACTATE": 1.0, "CBC": 2.0})
     assert bars == [("LACTATE", 0.004, 0.002, True), ("CBC", -0.001, 0.004, False)]
+
+
+# --- Vital chart axis: the data and the normal range both fit, with padding ---------------------
+
+
+def test_vital_axis_spans_the_values_and_the_normal_range() -> None:
+    # Values 95..99, normal range 96..100: span 95..100, padded by 10% of 5 on each side.
+    assert vital_axis([95.0, 99.0], low=96.0, high=100.0, pad_share=0.1) == (94.5, 100.5)
+
+
+def test_vital_axis_with_one_sided_range_and_missing_values() -> None:
+    # MAP 70..80 with only a lower bound 65: span 65..80, pad 1.5.
+    assert vital_axis([70.0, np.nan, 80.0], low=65.0, high=None, pad_share=0.1) == (63.5, 81.5)
+
+
+def test_vital_axis_without_values_or_range_is_none() -> None:
+    assert vital_axis([np.nan], low=None, high=None, pad_share=0.1) is None
+
+
+def test_vital_axis_never_has_zero_height() -> None:
+    lo, hi = vital_axis([37.0, 37.0], low=None, high=None, pad_share=0.1)
+    assert lo < 37.0 < hi

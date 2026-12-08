@@ -34,6 +34,7 @@ from sepsis.demo.view_model import (
     panel_rows,
     risk_band,
     risk_index,
+    vital_axis,
     voi_bars,
     ward_rows,
 )
@@ -84,6 +85,10 @@ class Demo:
         self.lam = float(self.meta["lambda"])
         self.costs = {p: float(c) for p, c in self.meta["costs"].items()}
         self.panels = self.meta["panels"]
+        # Display-only normal ranges (configs/demo.yaml); absent in folders exported before them.
+        self.vital_ranges: dict[str, Any] = dict(
+            self.meta.get("config", {}).get("vital_ranges", {})
+        )
         self.seconds_per_hour = float(self.meta.get("app", {}).get("seconds_per_hour", 1.5))
 
     def policy_hours(self, policy: str) -> pd.DataFrame:
@@ -143,8 +148,7 @@ def build(demo: Demo) -> None:
             with ui.link(target="/").classes("no-underline text-inherit"):
                 with ui.row().classes("items-center gap-2"):
                     ui.icon("monitor_heart", size="28px").classes("text-teal-600")
-                    ui.label("Sepsis Watch").classes("text-xl font-semibold tracking-tight")
-            ui.badge("ICU demo", color="teal").props("outline")
+                    ui.label("ICU Sepsis Tracker").classes("text-xl font-semibold tracking-tight")
             ui.space()
             ui.label().bind_text_from(state, "hour", lambda h: f"ICU hour {h}").classes(
                 "text-lg font-medium tabular-nums w-32 text-right"
@@ -165,12 +169,6 @@ def build(demo: Demo) -> None:
             ui.switch().bind_value(state, "dark").props("icon=dark_mode color=teal").tooltip(
                 "Dark mode"
             )
-        with ui.footer().classes(
-            "justify-center py-2 bg-slate-100 dark:bg-slate-900 text-slate-500 text-xs"
-        ):
-            ui.label(
-                "Research prototype on recorded data (PhysioNet/CinC 2019). Not for clinical use."
-            )
 
     def watch(render: Any, keys: tuple[str, ...]) -> None:
         """Re-render when any of `keys` changes in the shared state."""
@@ -188,7 +186,7 @@ def build(demo: Demo) -> None:
 
     @ui.page("/")
     def ward() -> None:
-        frame("Sepsis Watch · Ward")
+        frame("ICU Sepsis Tracker · Ward")
 
         @ui.refreshable
         def beds() -> None:
@@ -213,7 +211,7 @@ def build(demo: Demo) -> None:
                 with ui.row().classes("gap-3"):
                     _stat("Active alarms", str(alarms), "notifications_active", "red")
                     in_icu = int((rows["state"] != DISCHARGED).sum())
-                    _stat("In ICU", str(in_icu), "bed", "teal")
+                    _stat("Monitored", str(in_icu), "bed", "teal")
             with ui.grid().classes("w-full gap-4 grid-cols-1 sm:grid-cols-2 xl:grid-cols-4"):
                 for _, row in rows.iterrows():
                     _bed_card(row)
@@ -243,9 +241,9 @@ def build(demo: Demo) -> None:
                     if alarm:
                         ui.badge("ALARM", color="red").classes("alarm-pulse px-3 py-1 text-sm")
                     elif gone:
-                        ui.badge("discharged", color="grey").props("outline")
+                        ui.badge("record ended", color="grey").props("outline")
                 if gone:
-                    ui.label(f"Left the ICU after {int(row['hours_in_icu'])} h").classes(
+                    ui.label(f"Data ends after {int(row['hours_in_icu'])} h in ICU").classes(
                         "text-slate-500"
                     )
                     return
@@ -268,16 +266,18 @@ def build(demo: Demo) -> None:
                             str(row["trend"]), "text-slate-400"
                         )
                     ).tooltip(f"vs {demo.trend['rows']} h ago")
-                with ui.row().classes("items-center gap-2"):
+                with ui.row().classes("items-center gap-1 w-full flex-wrap"):
                     ui.chip(f"{row['band']} risk", color=color).props(
                         "dense square text-color=white"
                     )
                     suggestion = row["suggestion"]
                     if suggestion:
                         verb = "Consider" if state.get("policy") == MODEL else "Ordered"
-                        ui.chip(f"{verb} {suggestion}", icon="science", color="teal").props(
-                            "dense outline"
-                        )
+                        ui.label(verb).classes("text-xs text-slate-500 ml-1")
+                        for panel in str(suggestion).split(","):
+                            ui.chip(panel.strip(), icon="science", color="teal").props(
+                                "dense outline"
+                            )
                     else:
                         ui.chip("Wait", icon="hourglass_empty", color="grey").props("dense outline")
 
@@ -290,7 +290,7 @@ def build(demo: Demo) -> None:
     @ui.page("/patient/{number}")
     def patient(number: str) -> None:
         bed = f"Bed {number}"
-        frame(f"Sepsis Watch · {bed}")
+        frame(f"ICU Sepsis Tracker · {bed}")
         if bed not in set(demo.hours["bed"]):
             ui.label(f"No {bed} in this demo.").classes("p-6 text-lg")
             return
@@ -318,7 +318,7 @@ def build(demo: Demo) -> None:
                 with ui.column().classes("gap-0"):
                     ui.label(bed).classes("text-3xl font-semibold")
                     ui.label(
-                        f"Discharged after {last + 1} h"
+                        f"Data ends after {last + 1} h in ICU"
                         if gone
                         else f"{int(now['hour']) + 1} h in ICU"
                     ).classes("text-slate-500")
@@ -349,6 +349,7 @@ def build(demo: Demo) -> None:
                         for column, title, unit, color in VITAL_CHARTS:
                             _vital_chart(history, t, column, title, unit, color)
                 _labs(history, t)
+            _legend()
 
         def _risk_chart(history: pd.DataFrame, t: int) -> None:
             seen = history[history["hour"] <= t]
@@ -390,7 +391,12 @@ def build(demo: Demo) -> None:
                     {
                         "xAxis": onset,
                         "lineStyle": {"color": "#ea580c", "width": 2},
-                        "label": {"formatter": "sepsis onset", "color": "#ea580c"},
+                        "label": {
+                            "formatter": "sepsis onset",
+                            "color": "#ea580c",
+                            "position": "end",
+                            "distance": 4,
+                        },
                     }
                 )
                 series["markArea"] = {
@@ -398,7 +404,8 @@ def build(demo: Demo) -> None:
                     "itemStyle": {"color": "rgba(234, 88, 12, 0.10)"},
                     "label": {
                         "show": True,
-                        "position": "insideTop",
+                        "position": "top",
+                        "distance": 22,
                         "formatter": "early-warning window",
                         "color": "#ea580c",
                     },
@@ -407,7 +414,7 @@ def build(demo: Demo) -> None:
             ui.echart(
                 {
                     "animation": False,
-                    "grid": {"left": 40, "right": 20, "top": 30, "bottom": 30},
+                    "grid": {"left": 40, "right": 20, "top": 58, "bottom": 30},
                     "tooltip": {"trigger": "axis"},
                     "xAxis": {"type": "value", "min": 0, "max": last, "name": "hour"},
                     "yAxis": {"type": "value", "min": 0, "max": 100},
@@ -430,6 +437,26 @@ def build(demo: Demo) -> None:
                 return
             values = seen[column].to_numpy(dtype=float)
             latest = values[np.isfinite(values)][-1] if np.isfinite(values).any() else np.nan
+            bounds = demo.vital_ranges.get(column, {})
+            low, high = bounds.get("low"), bounds.get("high")
+            axis = vital_axis(
+                values, low=low, high=high, pad_share=float(demo.vital_ranges.get("pad_share", 0.1))
+            )
+            y_axis: dict[str, Any] = {"type": "value", "scale": True, "splitNumber": 4}
+            if axis is not None:
+                y_axis.update(min=axis[0], max=axis[1])
+            band: dict[str, Any] = {}
+            if low is not None or high is not None:
+                band = {
+                    "silent": True,
+                    "itemStyle": {"color": "rgba(16, 185, 129, 0.12)"},
+                    "data": [
+                        [
+                            {"yAxis": low if low is not None else axis[0] if axis else 0},
+                            {"yAxis": high if high is not None else axis[1] if axis else 0},
+                        ]
+                    ],
+                }
             with ui.column().classes("gap-0 w-full"):
                 with ui.row().classes("items-baseline gap-2"):
                     ui.label(title).classes("text-sm text-slate-500")
@@ -437,13 +464,14 @@ def build(demo: Demo) -> None:
                 ui.echart(
                     {
                         "animation": False,
-                        "grid": {"left": 36, "right": 8, "top": 8, "bottom": 20},
+                        "grid": {"left": 44, "right": 8, "top": 10, "bottom": 24},
                         "tooltip": {"trigger": "axis"},
                         "xAxis": {"type": "value", "min": 0, "max": demo.max_hour},
-                        "yAxis": {"type": "value", "scale": True},
+                        "yAxis": y_axis,
                         "series": [
                             {
                                 "type": "line",
+                                "markArea": band,
                                 "data": [
                                     [int(h), None if not np.isfinite(v) else round(float(v), 1)]
                                     for h, v in zip(seen["hour"], values, strict=True)
@@ -454,7 +482,51 @@ def build(demo: Demo) -> None:
                             }
                         ],
                     }
-                ).classes("w-full h-28")
+                ).classes("w-full h-44")
+
+        def _legend() -> None:
+            """What the screen's thresholds mean: the alarm line and the vitals' normal bands."""
+            with ui.card().classes("rounded-2xl p-4 w-full"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.icon("info", color="teal", size="22px")
+                    ui.label("How to read this screen").classes("text-lg font-semibold")
+                margin = float(demo.bands["medium_margin"])
+                ui.label(
+                    "Risk: 50 on the risk chart is the alarm line, the model's frozen threshold "
+                    f"(score {demo.threshold:.4f}, tuned on the training hospital). Above it: "
+                    f"HIGH and an alarm. Within {margin:g} below it: MEDIUM. Lower: LOW."
+                ).classes("text-sm")
+                ui.label(
+                    "Data ends: the recorded data stops here, which is not a discharge. "
+                    "The PhysioNet dataset ends every septic patient's record at most "
+                    f"{float(demo.meta['early_warning']['dt_late']):g} h after onset."
+                ).classes("text-sm")
+                rows = [
+                    (title, unit, demo.vital_ranges[column])
+                    for column, title, unit, _ in VITAL_CHARTS
+                    if column in demo.vital_ranges
+                ]
+                if not rows:
+                    return
+                ui.label(
+                    "Vitals: the green band is the normal range. It is shown for reading only; "
+                    "the model learns its own cut-offs from the data."
+                ).classes("text-sm")
+                with ui.grid().classes("w-full gap-x-6 gap-y-1 grid-cols-1 md:grid-cols-2 text-sm"):
+                    for title, unit, bound in rows:
+                        low, high = bound.get("low"), bound.get("high")
+                        span = (
+                            f"{low:g}–{high:g}"
+                            if low is not None and high is not None
+                            else f"{low:g} or more"
+                            if low is not None
+                            else f"{high:g} or less"
+                        )
+                        with ui.row().classes("w-full gap-2"):
+                            ui.label(title).classes("font-medium")
+                            ui.label(f"{span} {unit}")
+                            ui.space()
+                            ui.label(str(bound.get("source", ""))).classes("text-xs text-slate-500")
 
         def _labs(history: pd.DataFrame, t: int) -> None:
             with ui.card().classes("rounded-2xl p-4"):
@@ -472,7 +544,7 @@ def build(demo: Demo) -> None:
                             else:
                                 hour, status = row["last_request"]
                                 ui.chip(
-                                    f"ordered h{hour}: {STATUS_TEXT.get(status, status)}",
+                                    f"ordered at hour {hour}: {STATUS_TEXT.get(status, status)}",
                                     color=STATUS_COLOR.get(status, "grey"),
                                 ).props("dense outline")
                         for lab, value, ago in row["labs"][:4]:
@@ -490,7 +562,9 @@ def build(demo: Demo) -> None:
                     ui.label(title).classes("text-lg font-semibold")
                 requested = now["requested"] if isinstance(now["requested"], str) else None
                 if gone:
-                    ui.label("Patient has left the ICU.").classes("text-slate-500")
+                    ui.label("The record ends here: no more data for this patient.").classes(
+                        "text-slate-500"
+                    )
                     return
                 if policy == DOCTORS:
                     text = (
@@ -508,14 +582,18 @@ def build(demo: Demo) -> None:
                     ui.label("Wait: no test is worth ordering now").classes("text-base")
                 bars = voi_bars(now, lam=demo.lam, costs=demo.costs)
                 ui.label(
-                    "Expected benefit of each test (value of information) vs its price"
+                    "Expected benefit of each test (value of information) vs the ordering threshold"
                 ).classes("text-xs text-slate-500")
                 ui.echart(
                     {
                         "animation": False,
-                        "grid": {"left": 80, "right": 16, "top": 8, "bottom": 20},
+                        "grid": {"left": 80, "right": 16, "top": 8, "bottom": 36},
                         "tooltip": {"trigger": "axis"},
-                        "xAxis": {"type": "value"},
+                        "xAxis": {
+                            "type": "value",
+                            "axisLabel": {"hideOverlap": True, "margin": 12},
+                            "splitNumber": 3,
+                        },
                         "yAxis": {
                             "type": "category",
                             "data": [b[0] for b in bars],
@@ -539,16 +617,17 @@ def build(demo: Demo) -> None:
                                     "silent": True,
                                     "symbol": "none",
                                     "data": [{"xAxis": demo.lam}],
-                                    "label": {"formatter": "price (λ)"},
+                                    "label": {"show": False},
                                     "lineStyle": {"color": "#ef4444", "type": "dashed"},
                                 },
                             }
                         ],
                     }
-                ).classes("w-full h-56")
+                ).classes("w-full h-60")
                 ui.label(
-                    "A test is suggested when its benefit beats its price and no recent result "
-                    "exists. Advisory only."
+                    f"Red dashed line: the ordering threshold (λ = {demo.lam:g} score points). "
+                    "A test is suggested when its benefit is above it and no recent result exists. "
+                    "Advisory only."
                 ).classes("text-xs text-slate-500")
 
         def _reasons(now: pd.Series, band: str) -> None:
@@ -569,6 +648,10 @@ def build(demo: Demo) -> None:
                 if not found:
                     ui.label("Nothing is pushing the risk up right now.").classes("text-slate-500")
                     return
+                ui.label(
+                    "Number: the input's value now. Bar: how strongly it pushes the risk up "
+                    "(SHAP contribution)."
+                ).classes("text-xs text-slate-500")
                 top = max(float(c) for _, _, c in found)
                 for name, value, contrib in found:
                     with ui.column().classes("gap-0 w-full"):

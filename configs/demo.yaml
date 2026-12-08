@@ -31,6 +31,15 @@ trend:                 # the ward's trend arrow; display only, project_assumptio
   rows: 3              # compare with the score this many rows earlier
   min_change: 0.01     # smaller changes show as flat
 
+vital_ranges:          # display only: the shaded "normal" band of each vital chart. The model never
+                       # sees these; it learns its own cut-offs. Bounds are inclusive; null = none.
+  HR:    {low: 51,   high: 90,   source: "NEWS2 score 0 (SIRS: above 90 counts)"}
+  MAP:   {low: 65,   high: null, source: "Surviving Sepsis Campaign target: MAP 65 mmHg or more"}
+  Temp:  {low: 36.1, high: 38.0, source: "NEWS2 score 0 (SIRS: below 36 or above 38 counts)"}
+  Resp:  {low: 12,   high: 20,   source: "NEWS2 score 0 (SIRS: above 20 counts)"}
+  O2Sat: {low: 96,   high: null, source: "NEWS2 score 0 (SpO2 scale 1)"}
+  pad_share: 0.1       # y-axis padding around the values and the band
+
 reasons:
   top_k: 3             # "why is risk high": the largest positive LightGBM contributions
 
