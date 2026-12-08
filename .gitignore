@@ -35,3 +35,6 @@ uv.lock
 /docs/Report_on_risk_models.pdf
 
 /figures/
+
+# Local plan, not committed
+docs/plans/m9-1-edc-minimal.md
