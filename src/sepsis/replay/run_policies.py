@@ -28,6 +28,38 @@ training draws (unclipped), recorded in `voi_check.json` with the share of train
 strict rule drops at λ. KEEP_ALL is part of the hard check: it must predict exactly like the
 source run and every one of its requests must reveal something. And for all three, every revealed
 value must be a requested draw at its own row (`draw_reveal_check`): a dropped draw stays hidden.
+
+BAND_SKIP (M9-1, ADR-0014) needs a `band` block with its `drop_share` q and an optional `side`
+(`both`, the default, or `low`). At a draw row it keeps every drawn panel iff
+|score - threshold| <= δ (`low`: iff threshold - score <= δ, so only draws clearly below the
+threshold are skipped), with the fit's frozen threshold; δ per fit is the (1 - q)-quantile of
+that distance over the fit's training draw rows (a draw of any panel in the cleaned record,
+clipped at 0), from the source run's stored out-of-fold scores (mix: that outer fold's rows
+only). `band_check.json` records δ and the training skip share per fit and the realised share of
+skipped draw rows per scored part. Every reduction run's `scores.json` also carries the skip
+safety (`sepsis.replay.clinical.skip_safety`: critical results missed, guideline-protected skips).
+
+STABLE and STABLE_BAND (M9-1 Tier 2, ADR-0014) need a `stable` block: the draw-target config
+(`targets_config`, decisions: draws; its feature rows are the model inputs) and the skip share
+`drop_share` q. Per fit, per panel a LightGBM classifier of the stability target
+(`sepsis.labels.stability`, a label) on the fit's training draws (mix: the rows of outer fold k),
+models from the `model` block of `configs/stability.yaml`; one cut per fit across panels from the
+out-of-fold P(stable) over the stored folds, so at most a share q of the training draws is skipped
+(`sepsis.replay.stability_fit`). STABLE skips each drawn panel iff P(stable) > cut; STABLE_BAND
+skips it only if that holds AND its row is outside BAND_SKIP's band (the `band` block, `side`
+included). `stability_check.json` records per fit the cut, the training skip share and the
+out-of-fold measures, and per scored part and panel the eval-side measures (the eval patients'
+as-recorded draws) and the replay ones (P(stable) against stability with respect to the value the
+replay showed: the train/apply mismatch), with the realised skip shares. The fitted models are
+saved as `<setup>/stability_<PANEL>.joblib` (mix: `mix/fold<k>/...`), sha256 in `meta.json`.
+
+The final flag (M8-1, `final_eval: true`): the one other entry point that unlocks the test parts
+(with `sepsis.eval.final_eval`). Allowed only for NONE, with `final-` ids, on a final source run
+(its meta.json says eval `test`, its id starts with `final-`) made under a tag HEAD still carries,
+on a clean tree with every config and source file tracked (`--allow-dirty` does not apply). The
+source run's models are refit on dev exactly as the final run fitted them (`final_plans`, checked
+against its stored test predictions); test patients are loaded only to be replayed and scored.
+A final source run is never replayed without the flag.
 """
 
 from __future__ import annotations
@@ -38,11 +70,12 @@ import json
 import shutil
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import date
 from pathlib import Path
 from typing import Any
 
+import joblib
 import numpy as np
 import pandas as pd
 
@@ -50,7 +83,21 @@ from sepsis.action.baselines import AllPolicy, NonePolicy
 from sepsis.action.policy import Policy
 from sepsis.action.voi import VoiPolicy
 from sepsis.config import EVAL_CONFIG, load_yaml
+from sepsis.data.clean import clean
+from sepsis.data.splits import load_patient_hours, load_project_split
 from sepsis.eval import run_experiment
+from sepsis.eval.final_eval import (
+    EVAL_PART,
+    ID_PREFIX,
+    TagCheck,
+    UntrackedCheck,
+    final_plans,
+    head_tags,
+    refuse_partial,
+    untracked_files,
+    with_test,
+)
+from sepsis.eval.model_files import sha256_file
 from sepsis.eval.refit import load_run
 from sepsis.eval.run_experiment import (
     LOG_PATH,
@@ -65,14 +112,39 @@ from sepsis.eval.runner import PARTIAL_NOTE, RESULT_NAMES, _cell
 from sepsis.eval.scorer import scorer_sha256
 from sepsis.eval.tables import KEYS
 from sepsis.labels.build_voi_features import VoiInputs, load_voi_inputs
+from sepsis.labels.stability import load_stability_tolerances, stable_draws
 from sepsis.labels.voi import load_voi_config
-from sepsis.replay.baselines import AsRecordedPolicy
-from sepsis.replay.engine import ReplayResult
+from sepsis.replay.baselines import AsRecordedPolicy, drawn_panels
+from sepsis.replay.clinical import load_skip_safety
+from sepsis.replay.engine import ReplayResult, replay_codes
 from sepsis.replay.models import ReplayModel, replay_models, replay_setup, score_replay
-from sepsis.replay.reduce import KeepAllPolicy, RandomDropPolicy, ReducePolicy
+from sepsis.replay.reduce import (
+    BAND_SIDES,
+    BandSkipPolicy,
+    KeepAllPolicy,
+    RandomDropPolicy,
+    ReducePolicy,
+    StableBandPolicy,
+    StablePolicy,
+)
 from sepsis.replay.reveal import REVEALED
+from sepsis.replay.stability_fit import (
+    PanelStability,
+    StabilityModelConfig,
+    cut_for_skip_share,
+    fit_stability_models,
+    load_stability_model_config,
+    measures_by_panel,
+    oof_p_stable,
+    replay_stable,
+    stability_rows,
+    stable_train_skip_share,
+)
 from sepsis.replay.voi_fit import (
     VoiPolicyConfig,
+    band_train_skip_share,
+    band_training_distances,
+    delta_for_skip_share,
     fit_voi_models,
     lambda_for_drop_share,
     lambda_from_quantile,
@@ -91,14 +163,21 @@ POLICIES: dict[str, Callable[[Mapping[str, Any]], Policy]] = {
     "KEEP_ALL": lambda panels: KeepAllPolicy(panels),
 }
 CONFIG_KEYS = {"source_run", "policies", "note"}
+FINAL_KEY = "final_eval"  # optional: replay a final source run on the test parts (M8-1)
+FINAL_POLICIES = ("NONE",)
 VOI = "VOI"  # fitted per setup and fold, so not a POLICIES factory
 VOI_KEYS = {"targets_config", "policy_config"}  # plus exactly one of LAMBDA_KEYS
 LAMBDA_KEYS = ("lambda", "lambda_quantile")
 REDUCE, RANDOM_DROP = "REDUCE", "RANDOM_DROP"  # need the `reduce` block (ADR-0012)
 REDUCE_KEYS = {"targets_config", "policy_config", "drop_share", "seed"}
+BAND = "BAND_SKIP"  # needs the `band` block (M9-1, ADR-0014)
+BAND_KEYS = {"drop_share"}  # required; `side` is optional (BAND_SIDES, default "both")
 # Policies that reveal with a look-back of 1 row (`lookback_rows`, ADR-0012): every reveal must be
-# a requested draw at its own row (`draw_reveal_check`).
-ONE_ROW = ("KEEP_ALL", RANDOM_DROP, REDUCE)
+# a requested draw at its own row (`draw_reveal_check`), and their scores carry the skip safety.
+STABLE, STABLE_BAND = "STABLE", "STABLE_BAND"  # need the `stable` block (M9-1 Tier 2)
+STABLE_KEYS = {"targets_config", "drop_share"}
+STABILITY_CONFIG = Path("configs/stability.yaml")  # `stable` tolerances and the `model` block
+ONE_ROW = ("KEEP_ALL", RANDOM_DROP, REDUCE, BAND, STABLE, STABLE_BAND)
 SCORE_KEYS = ("A_to_B", "B_to_A", "mix_A", "mix_B")  # the LOG's four results, in order
 ATOL = 1e-9
 
@@ -115,15 +194,27 @@ def check_replay_config(cfg: Any, path: Path) -> dict[str, Any]:
     names = set(cfg.get("policies") or {})
     voi = VOI in names
     reduce = bool({REDUCE, RANDOM_DROP} & names)
+    band = bool({BAND, STABLE_BAND} & names)
+    stable = bool({STABLE, STABLE_BAND} & names)
     wanted = CONFIG_KEYS | ({"voi"} if voi else set()) | ({"reduce"} if reduce else set())
+    wanted |= {"band"} if band else set()
+    wanted |= {"stable"} if stable else set()
+    wanted |= {FINAL_KEY} & set(cfg)
+    if FINAL_KEY in cfg and not isinstance(cfg[FINAL_KEY], bool):
+        raise ValueError(f"{path}: {FINAL_KEY} must be true or false")
     if set(cfg) != wanted:
         raise ValueError(
             f"{path}: the replay config needs exactly the keys {sorted(wanted)} "
             "(the voi block only with the VOI policy, the reduce block only with REDUCE or "
-            "RANDOM_DROP)"
+            "RANDOM_DROP, the band block only with BAND_SKIP or STABLE_BAND, the stable block "
+            "only with STABLE or STABLE_BAND)"
         )
     if reduce:
         _check_reduce_block(cfg["reduce"], path)
+    if band:
+        _check_band_block(cfg["band"], path)
+    if stable:
+        _check_stable_block(cfg["stable"], path)
     if voi:
         block = cfg["voi"]
         if not isinstance(block, dict) or not VOI_KEYS <= set(block):
@@ -160,6 +251,31 @@ def _check_reduce_block(block: Any, path: Path) -> None:
         raise ValueError(f"{path}: reduce.drop_share must be in (0, 1), got {q!r}")
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         raise ValueError(f"{path}: reduce.seed must be a non-negative integer, got {seed!r}")
+
+
+def _check_band_block(block: Any, path: Path) -> None:
+    if not isinstance(block, dict) or not BAND_KEYS <= set(block) <= BAND_KEYS | {"side"}:
+        raise ValueError(f"{path}: band needs the keys {sorted(BAND_KEYS)} and optionally side")
+    q = block["drop_share"]
+    if isinstance(q, bool) or not isinstance(q, int | float) or not 0 < q < 1:
+        raise ValueError(f"{path}: band.drop_share must be in (0, 1), got {q!r}")
+    if block.get("side", "both") not in BAND_SIDES:
+        raise ValueError(f"{path}: band.side must be one of {BAND_SIDES}, got {block['side']!r}")
+
+
+def _check_stable_block(block: Any, path: Path) -> None:
+    if not isinstance(block, dict) or set(block) != STABLE_KEYS:
+        raise ValueError(f"{path}: stable needs exactly the keys {sorted(STABLE_KEYS)}")
+    if not isinstance(block["targets_config"], str):
+        raise ValueError(f"{path}: stable.targets_config must be a path")
+    q = block["drop_share"]
+    if isinstance(q, bool) or not isinstance(q, int | float) or not 0 < q < 1:
+        raise ValueError(f"{path}: stable.drop_share must be in (0, 1), got {q!r}")
+
+
+def band_side(block: Mapping[str, Any]) -> str:
+    """The side of a checked `band` block: `both` unless it names `low`."""
+    return str(block.get("side", "both"))
 
 
 def reduce_models_config(block: Mapping[str, Any]) -> VoiPolicyConfig:
@@ -292,8 +408,10 @@ def replay_log_row(
     scores: Mapping[str, Mapping[str, Any]],
     note: str,
     source_run: str,
+    eval_part: str = "dev",
 ) -> str:
-    """One `experiments/LOG.md` row for one policy's replay (the header in that file)."""
+    """One `experiments/LOG.md` row for one policy's replay (the header in that file). `eval_part`
+    is `test` for the final flag only."""
     found = [scores.get(key) for key in SCORE_KEYS]
     utilities = [_fmt(None if v is None else v["utility"], ".3f") for v in found]
     run = [v for v in found if v is not None]
@@ -317,7 +435,7 @@ def replay_log_row(
         f"labs/pt-day {per_setup}",
         f"unavailable rate {unavailable}",
     ]
-    cells = [run_id, date, sha, config_path, "dev", *utilities, auroc, burden, "; ".join(parts)]
+    cells = [run_id, date, sha, config_path, eval_part, *utilities, auroc, burden, "; ".join(parts)]
     return "| " + " | ".join(_cell(c) for c in cells) + " |"
 
 
@@ -449,8 +567,352 @@ def reduce_policy_factory(
     return build
 
 
+def band_policy_factory(
+    source_dir: Path,
+    setup: str,
+    draw_rows: Collection[tuple[str, int]],
+    drop_share: float,
+    panels: Mapping[str, Any],
+    checks: list[dict[str, Any]],
+    side: str = "both",
+) -> Callable[[ReplayModel], BandSkipPolicy]:
+    """BAND_SKIP per fit (M9-1, ADR-0014): δ from the fit's training side only.
+
+    The distances (`side`, `band_distance`) of the out-of-fold score from the fit's frozen
+    threshold at the fit's training draw
+    rows, from the source run's stored `<setup>/predictions.parquet` (`kind == 'oof'`; mix: the
+    rows of the fit's outer fold, its inner CV over that fold's training side), as the threshold
+    itself was tuned. `draw_rows` may hold every dev patient's draw rows; only the fit's
+    `trained_ids` are read. δ, the training skip share and the counts go to `checks`."""
+    stored = pd.read_parquet(Path(source_dir) / setup / "predictions.parquet")
+
+    def build(item: ReplayModel) -> BandSkipPolicy:
+        trained = set(item.trained_ids)
+        mine = {key for key in draw_rows if key[0] in trained}
+        distances = band_training_distances(
+            stored,
+            mine,
+            item.threshold,
+            outer_fold=item.outer_fold,
+            trained_ids=trained,
+            side=side,
+        )
+        delta = delta_for_skip_share(distances, drop_share)
+        skip = band_train_skip_share(distances, delta)
+        print(
+            f"[replay] {item.setup} outer {item.outer_fold}: band delta {delta:.6g} ({side}), "
+            f"training skip share {skip:.3f}",
+            flush=True,
+        )
+        checks.append(
+            {
+                "setup": item.setup,
+                "outer_fold": item.outer_fold,
+                "threshold": item.threshold,
+                "drop_share": drop_share,
+                "side": side,
+                "delta": delta,
+                "train_draw_rows": len(distances),
+                "train_skip_share": skip,
+            }
+        )
+        return BandSkipPolicy(item.threshold, delta, panels, side=side)
+
+    return build
+
+
+def band_check(
+    fits: list[dict[str, Any]], scores: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
+    """`band_check.json`: δ per fit and the realised skip shares on the eval side per scored part
+    (draw rows with no panel requested, and single draws), from the run's scores."""
+    return {
+        "fits": fits,
+        "eval_skip_share": {k: v.get("skipped_draw_row_share") for k, v in scores.items()},
+        "eval_skipped_draw_share": {k: v.get("skipped_draw_share") for k, v in scores.items()},
+    }
+
+
+def stable_policy_factory(
+    inputs: VoiInputs,
+    stable: pd.DataFrame,
+    cfg: StabilityModelConfig,
+    *,
+    drop_share: float,
+    panels: Mapping[str, Any],
+    folds: pd.Series,
+    fits: list[dict[str, Any]],
+    band: Callable[[ReplayModel], BandSkipPolicy] | None = None,
+) -> Callable[[ReplayModel], StablePolicy]:
+    """STABLE per fit (M9-1 Tier 2, ADR-0014), or STABLE_BAND with `band` (a BAND_SKIP factory).
+
+    For each fold model of a setup: the fit's training draws (`training_rows`: the setup's draw
+    targets, mix only outer fold k's, never a scored patient) with their stability target
+    (`stable`, every dev draw; a label), the out-of-fold P(stable) over the stored `folds`, one
+    cut at the `drop_share` q across panels (`cut_for_skip_share`), the per-panel classifiers
+    fitted on all the fit's training draws, and the eval-side P(stable) at the scored patients'
+    as-recorded draws (evaluation only). Each fit's record goes to `fits`; `_eval`, `_models` and
+    `_policy` are for the stability check and the saved models, never written as such."""
+
+    def build(item: ReplayModel) -> StablePolicy:
+        rows = training_rows(
+            inputs.targets[item.setup],
+            inputs.features,
+            outer_fold=item.outer_fold,
+            scored=item.scored_ids,
+        )
+        strangers = sorted(set(rows["patient_id"]) - set(item.trained_ids))
+        if item.trained_ids and strangers:
+            raise ValueError(
+                f"training draws of patients the fit never trained on: {strangers[:3]}"
+            )
+        rows = stability_rows(rows, stable)
+        print(
+            f"[replay] {item.setup} outer {item.outer_fold}: fitting stability models on "
+            f"{rows['patient_id'].nunique()} patients ...",
+            flush=True,
+        )
+        p = oof_p_stable(rows, folds, inputs.feature_columns, cfg)
+        cut = cut_for_skip_share(p, drop_share)
+        skipped = stable_train_skip_share(p, cut)
+        models = fit_stability_models(rows, inputs.feature_columns, cfg)
+        print(
+            f"[replay] {item.setup} outer {item.outer_fold}: cut {cut:.6g}, "
+            f"training skip share {skipped:.3f} (q {drop_share})",
+            flush=True,
+        )
+        scored = inputs.features[inputs.features["patient_id"].isin(set(item.scored_ids))]
+        on_eval = scored.merge(stable, on=["patient_id", "t", "panel"], how="inner")
+        p_eval = np.full(len(on_eval), np.nan)
+        for panel, model in models.items():
+            mask = (on_eval["panel"] == panel).to_numpy()
+            if mask.any():
+                p_eval[mask] = model.p_stable(on_eval.loc[mask, inputs.feature_columns])
+        if band is None:
+            policy = StablePolicy(
+                models, cut=cut, feature_columns=inputs.feature_columns, panels_config=panels
+            )
+        else:
+            banded = band(item)
+            policy = StableBandPolicy(
+                models,
+                cut=cut,
+                feature_columns=inputs.feature_columns,
+                threshold=banded.threshold,
+                delta=banded.delta,
+                panels_config=panels,
+                side=banded.side,
+            )
+        fits.append(
+            {
+                "setup": item.setup,
+                "outer_fold": item.outer_fold,
+                "drop_share": drop_share,
+                "cut": cut,
+                "train_draws": len(rows),
+                "train_skip_share": skipped,
+                "train_oof": measures_by_panel(rows.assign(p_stable=p), cfg.ici_lowess),
+                "_eval": on_eval[["patient_id", "t", "panel", "stable"]].assign(p_stable=p_eval),
+                "_models": models,
+                "_policy": policy,
+                "_real_of": replay_codes(item.scored_ids),
+            }
+        )
+        return policy
+
+    return build
+
+
+def _part_of(setup: str, patients: pd.Series, hospital: pd.Series) -> pd.Series:
+    """The `scores.json` part of each row: the setup, or `mix_<hospital>` (ADR-0004)."""
+    if setup != "mix":
+        return pd.Series(setup, index=patients.index)
+    return "mix_" + patients.map(hospital).astype(str)
+
+
+def stability_check(
+    fits: list[dict[str, Any]],
+    replay: Mapping[str, pd.DataFrame],
+    scores: Mapping[str, Mapping[str, Any]],
+    hospital: pd.Series,
+    lowess_settings: Mapping[str, Any],
+) -> dict[str, Any]:
+    """`stability_check.json`: per fit the cut, training skip share and out-of-fold measures;
+    per scored part and panel the eval-side measures (as-recorded draws of the scored patients)
+    and the replay measures (the policy's P(stable) against stability with respect to the value
+    the replay showed, `stable_replay`, next to the target's share, `stable_target`: the
+    train/apply mismatch), and the realised skip shares of the replay. Reported whatever the
+    replay shows. `replay`: setup -> `patient_id, hour, panel, p_stable, stable_replay,
+    stable_target`; `hospital`: patient_id -> A or B."""
+    out: dict[str, Any] = {
+        "fits": [{k: v for k, v in f.items() if not k.startswith("_")} for f in fits],
+        "eval": {},
+        "replay": {},
+    }
+    evals = [f["_eval"].assign(_setup=f["setup"]) for f in fits if "_eval" in f]
+    if evals:
+        table = pd.concat(evals, ignore_index=True)
+        parts = pd.concat(
+            [
+                _part_of(setup, group["patient_id"], hospital)
+                for setup, group in table.groupby("_setup", sort=False)
+            ]
+        )
+        table = table.assign(_part=parts.reindex(table.index))
+        for part, group in table.groupby("_part", sort=True):
+            out["eval"][str(part)] = measures_by_panel(group, lowess_settings)
+    for setup, table in replay.items():
+        table = table.assign(_part=_part_of(setup, table["patient_id"], hospital))
+        for part, group in table.groupby("_part", sort=True):
+            measured = measures_by_panel(
+                group.assign(stable=group["stable_replay"]), lowess_settings
+            )
+            for panel, values in measured.items():
+                mine = group.loc[group["panel"] == panel, "stable_target"]
+                found = mine.dropna()  # None, never NaN, in the JSON when no target was found
+                values["target_stable_share"] = float(found.mean()) if len(found) else None
+            out["replay"][str(part)] = measured
+    out["replay_skip_share"] = {k: v.get("skipped_draw_share") for k, v in scores.items()}
+    out["replay_skip_row_share"] = {k: v.get("skipped_draw_row_share") for k, v in scores.items()}
+    return out
+
+
+def replay_stability(
+    fits: list[dict[str, Any]],
+    results: Mapping[str, ReplayResult],
+    hours: pd.DataFrame,
+    stable: pd.DataFrame,
+    settings: Any,
+    tol: Any,
+) -> dict[str, pd.DataFrame]:
+    """Per setup, every P(stable) the fits' policies computed in the replay, with the draw's
+    stability against the value the replay showed and the target's (evaluation only: reads the
+    cleaned record)."""
+    out = {}
+    for setup, result in results.items():
+        # the policy logs per-replay codes (restarting at p000000 in every fold's replay): map
+        # each fit's codes back to real ids before the fits are put together
+        decided = [
+            pd.DataFrame(
+                f["_policy"].decided, columns=["patient_id", "hour", "panel", "p_stable"]
+            ).assign(patient_id=lambda d, f=f: d["patient_id"].map(f["_real_of"]))
+            for f in fits
+            if f["setup"] == setup
+        ]
+        table = pd.concat(decided, ignore_index=True) if decided else pd.DataFrame()
+        if table.empty:
+            continue
+        patients = set(table["patient_id"])
+        record = clean(hours[hours["patient_id"].isin(patients)], settings.cleaning)
+        table = table.astype({"hour": int})
+        shown = replay_stable(table, result.requests, record, settings.panels, tol)
+        target = table.merge(
+            stable.rename(columns={"t": "hour"}), on=["patient_id", "hour", "panel"], how="left"
+        )["stable"]
+        out[setup] = table.assign(
+            stable_replay=shown, stable_target=target.astype(float).to_numpy()
+        )
+    return out
+
+
+def save_stability_models(fits: list[dict[str, Any]], folder: Path) -> dict[str, str]:
+    """Write each fit's models as `<setup>/stability_<PANEL>.joblib` (mix:
+    `mix/fold<k>/stability_<PANEL>.joblib`) under `folder`; returns relative path -> sha256."""
+    saved = {}
+    for fit in fits:
+        sub = Path(fit["setup"])
+        if fit["outer_fold"] is not None:
+            sub = sub / f"fold{int(fit['outer_fold'])}"
+        (folder / sub).mkdir(parents=True, exist_ok=True)
+        models: Mapping[str, PanelStability] = fit["_models"]
+        for panel, model in models.items():
+            name = (sub / f"stability_{panel}.joblib").as_posix()
+            joblib.dump(model, folder / name)
+            saved[name] = sha256_file(folder / name)
+    return saved
+
+
+def check_final_replay(
+    cfg: Mapping[str, Any],
+    source_dir: Path,
+    config_path: Path,
+    *,
+    dirty: bool,
+    tag_check: TagCheck,
+    untracked_check: UntrackedCheck,
+) -> str | None:
+    """Refuse a replay that must not touch the test parts. Returns the source run's tag for a
+    final replay, None for a dev replay (whose source must not be a final run)."""
+    meta_path = source_dir / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    final_source = meta.get("eval") == EVAL_PART
+    if not cfg.get(FINAL_KEY):
+        if final_source:
+            raise RunRefusedError(
+                f"{source_dir.name} is a final run; replaying it needs {FINAL_KEY}: true"
+            )
+        return None
+    if not (final_source and source_dir.name.startswith(ID_PREFIX)):
+        raise RunRefusedError(
+            f"{FINAL_KEY} needs a final source run (eval {EVAL_PART!r}, id {ID_PREFIX}...); "
+            f"{source_dir.name} is not one"
+        )
+    others = sorted(set(cfg["policies"]) - set(FINAL_POLICIES))
+    if others:
+        raise RunRefusedError(f"a final replay runs only {list(FINAL_POLICIES)}, not {others}")
+    bad_ids = sorted(str(i) for i in cfg["policies"].values() if not str(i).startswith(ID_PREFIX))
+    if bad_ids:
+        raise RunRefusedError(f"final replay ids must start with {ID_PREFIX!r}: {bad_ids}")
+    if dirty:
+        raise RunRefusedError("the git tree is dirty; a final replay runs on a clean tree")
+    tag = str(meta.get("tag"))
+    if tag not in tag_check():
+        raise RunRefusedError(f"HEAD does not carry the source run's tag {tag!r}")
+    untracked = untracked_check([config_path])
+    if untracked:
+        raise RunRefusedError(
+            f"untracked files {untracked}: every config and source file must be in the tagged "
+            "commit"
+        )
+    return tag
+
+
+def load_final_replay_data(
+    source_cfg: Mapping[str, Any],
+) -> tuple[run_experiment.DevData, dict[str, list[Any]]]:
+    """The final replay's data: the dev tables (training side, dev only) plus the test patients'
+    tables and hours, unlocked here, and the final plans per setup (refit on dev, scored on
+    test). Raises if a plan would refit on a non-dev patient."""
+    split = load_project_split(part="all", final_eval=True)
+    test_ids = split.loc[split["split"] == "test", "patient_id"]
+    test_hours = load_patient_hours(["A", "B"], test_ids, final_eval=True)
+    test_hours = test_hours.sort_values(KEYS, kind="stable").reset_index(drop=True)
+    dev = run_experiment.load_dev_tables(source_cfg)
+    tables, _ = with_test(dev, test_hours)
+    combined = run_experiment.DevData(
+        tables=tables,
+        hours=pd.concat([dev.hours, test_hours], ignore_index=True),
+        split=split,
+        cache=dev.cache,
+        cache_dir=dev.cache_dir,
+        settings=dev.settings,
+    )
+    dev_ids = set(split.loc[split["split"] == "dev", "patient_id"])
+    plans = {}
+    for setup in source_cfg["split"]["setups"]:
+        plans[setup] = final_plans(split, setup)
+        if any(not set(p.refit) <= dev_ids for p in plans[setup]):
+            raise ValueError(f"{setup}: a final replay model would be fitted outside the dev part")
+    return combined, plans
+
+
 def main(
-    argv: list[str] | None = None, *, root: Path = Path("."), git_check: GitCheck = git_state
+    argv: list[str] | None = None,
+    *,
+    root: Path = Path("."),
+    git_check: GitCheck = git_state,
+    tag_check: TagCheck = head_tags,
+    untracked_check: UntrackedCheck = untracked_files,
 ) -> int:
     """Replay, score, check and log. The keyword arguments exist for tests only."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -462,7 +924,7 @@ def main(
 
     # 1. Refuse runs that must not start, before any computation.
     cfg = load_replay_config(args.config)
-    known = sorted({*POLICIES, VOI, REDUCE, RANDOM_DROP})
+    known = sorted({*POLICIES, VOI, REDUCE, RANDOM_DROP, BAND, STABLE, STABLE_BAND})
     unknown = sorted(set(cfg["policies"]) - set(known))
     if unknown:
         raise RunRefusedError(f"unknown policies {unknown}; known: {known}")
@@ -479,6 +941,17 @@ def main(
                 "(decisions: draws)"
             )
         reduce_cfg = reduce_models_config(cfg["reduce"])
+    stable_names = [name for name in (STABLE, STABLE_BAND) if name in cfg["policies"]]
+    if stable_names:
+        stable_targets = load_voi_config(load_yaml(Path(cfg["stable"]["targets_config"])))
+        if stable_targets.decisions != "draws":
+            raise RunRefusedError(
+                f"{cfg['stable']['targets_config']}: the stability models need draw targets "
+                "(decisions: draws)"
+            )
+        stability_raw = load_yaml(STABILITY_CONFIG)
+        tolerances = load_stability_tolerances(stability_raw["stable"])
+        stability_cfg = load_stability_model_config(stability_raw["model"])
     if "AS_RECORDED" in cfg["policies"] and "ALL" not in cfg["policies"]:
         raise RunRefusedError("the M5 check compares AS_RECORDED with ALL; run both")
     log_path = root / LOG_PATH
@@ -489,23 +962,48 @@ def main(
     for run_id in ids.values():
         if (root / RUNS_DIR / run_id).exists():
             raise RunRefusedError(f"{root / RUNS_DIR / run_id} exists; never overwritten")
+        if cfg.get(FINAL_KEY):
+            refuse_partial(root / RUNS_DIR / run_id)
     source_dir = root / RUNS_DIR / str(cfg["source_run"])
     if not source_dir.is_dir():
         raise RunRefusedError(f"source run {source_dir} not found")
     if str(cfg["source_run"]) not in logged_ids(log_path):
         raise RunRefusedError(f"source run {cfg['source_run']!r} is not in {log_path}")
     sha, dirty = git_check()
+    tag = check_final_replay(
+        cfg,
+        source_dir,
+        Path(args.config),
+        dirty=dirty,
+        tag_check=tag_check,
+        untracked_check=untracked_check,
+    )
+    final = tag is not None
     if dirty and not args.allow_dirty:
         raise RunRefusedError("the git tree is dirty; commit first or pass --allow-dirty")
     sha = f"{sha}-dirty" if dirty else sha
 
-    # 2. Dev patients and the source run's models, refitted once per setup.
+    # 2. Dev patients (plus the test parts for a final replay) and the source run's models,
+    #    refitted once per setup.
     source_cfg, _ = load_run(source_dir)
-    dev = run_experiment.load_dev_tables(source_cfg)
+    if final:
+        dev, final_plans_by_setup = load_final_replay_data(source_cfg)
+    else:
+        dev = run_experiment.load_dev_tables(source_cfg)
     panels = dev.settings.panels
     voi_inputs = reduce_inputs = None
     voi_checks: list[dict[str, Any]] = []
     reduce_checks: list[dict[str, Any]] = []
+    # per policy, so BAND and STABLE_BAND in one config never mix their fits
+    band_checks: dict[str, list[dict[str, Any]]] = {BAND: [], STABLE_BAND: []}
+    stable_fits: dict[str, list[dict[str, Any]]] = {name: [] for name in stable_names}
+    draw_rows: set[tuple[str, int]] = set()
+    if {BAND, STABLE_BAND} & set(cfg["policies"]):  # every dev draw row; each fit reads its own
+        draw_rows = set(drawn_panels(clean(dev.hours, dev.settings.cleaning), panels))
+    stable_inputs = stable_table = None
+    if stable_names:  # the target of every dev draw (a label); each fit reads its training side's
+        stable_inputs = load_voi_inputs(Path(cfg["stable"]["targets_config"]), source_dir, dev)
+        stable_table = stable_draws(clean(dev.hours, dev.settings.cleaning), panels, tolerances)
     if voi_cfg is not None:
         voi_inputs = load_voi_inputs(Path(cfg["voi"]["targets_config"]), source_dir, dev)
     if REDUCE in cfg["policies"]:
@@ -514,7 +1012,9 @@ def main(
     seconds: dict[str, float] = dict.fromkeys(ids, 0.0)
     for setup in source_cfg["split"]["setups"]:
         print(f"[replay] {setup}: refitting the source run's models ...", flush=True)
-        models = replay_models(source_dir, setup, dev=dev)
+        models = replay_models(
+            source_dir, setup, dev=dev, plans=final_plans_by_setup[setup] if final else None
+        )
         for name in ids:
             print(f"[replay] {setup}: {name} ...", flush=True)
             t0 = time.perf_counter()
@@ -544,17 +1044,51 @@ def main(
             elif name == RANDOM_DROP:
                 block = cfg["reduce"]
                 policy = RandomDropPolicy(float(block["drop_share"]), int(block["seed"]), panels)
+            elif name == BAND:
+                policy = band_policy_factory(
+                    source_dir,
+                    setup,
+                    draw_rows,
+                    float(cfg["band"]["drop_share"]),
+                    panels,
+                    band_checks[BAND],
+                    side=band_side(cfg["band"]),
+                )
+            elif name in (STABLE, STABLE_BAND):
+                assert stable_inputs is not None and stable_table is not None
+                band_factory = None
+                if name == STABLE_BAND:
+                    band_factory = band_policy_factory(
+                        source_dir,
+                        setup,
+                        draw_rows,
+                        float(cfg["band"]["drop_share"]),
+                        panels,
+                        band_checks[STABLE_BAND],
+                        side=band_side(cfg["band"]),
+                    )
+                policy = stable_policy_factory(
+                    stable_inputs,
+                    stable_table,
+                    stability_cfg,
+                    drop_share=float(cfg["stable"]["drop_share"]),
+                    panels=panels,
+                    folds=dev.split.set_index("patient_id")["fold"],
+                    fits=stable_fits[name],
+                    band=band_factory,
+                )
             else:
                 policy = POLICIES[name](panels)
             results[name][setup] = replay_setup(source_dir, setup, policy, dev=dev, models=models)
             seconds[name] += time.perf_counter() - t0
 
     # 3. Score and write each policy's run folder as <id>.partial.
+    safety = load_skip_safety() if set(ids) & set(ONE_ROW) else None
     scores = {
         name: {
             key: value
             for s, r in by_setup.items()
-            for key, value in score_replay(r, s, dev).items()
+            for key, value in score_replay(r, s, dev, safety if name in ONE_ROW else None).items()
         }
         for name, by_setup in results.items()
     }
@@ -578,27 +1112,51 @@ def main(
             _write_json(partial / "voi_check.json", voi_checks)
         if name == REDUCE:
             _write_json(partial / "voi_check.json", reduce_checks)
+        if name in (BAND, STABLE_BAND):
+            _write_json(partial / "band_check.json", band_check(band_checks[name], scores[name]))
+        stability_models: dict[str, str] = {}
+        if name in stable_fits:
+            fits = stable_fits[name]
+            replayed = replay_stability(
+                fits, results[name], dev.hours, stable_table, dev.settings, tolerances
+            )
+            hospital = dev.split.set_index("patient_id")["hospital"]
+            _write_json(
+                partial / "stability_check.json",
+                stability_check(fits, replayed, scores[name], hospital, stability_cfg.ici_lowess),
+            )
+            stability_models = save_stability_models(fits, partial)
         _write_json(
             partial / "meta.json",
             {
                 "id": run_id,
                 "policy": name,
                 "source_run": cfg["source_run"],
+                "eval": EVAL_PART if final else "dev",
+                **({"tag": tag} if final else {}),
                 "sha": sha,
                 "dirty": dirty,
                 "date": today,
                 "command": " ".join([Path(sys.argv[0]).name, *(argv or sys.argv[1:])]),
                 "scorer_sha256": scorer_sha256(Path(eval_config["scorer"]["path"])),
-                "versions": run_experiment._versions(),
+                "versions": run_experiment.versions(),
                 "replay_seconds": round(seconds[name], 1),
                 **({"voi": dict(cfg["voi"])} if name == VOI else {}),
                 **({"reduce": dict(cfg["reduce"])} if name in (REDUCE, RANDOM_DROP) else {}),
+                **({"band": dict(cfg["band"])} if name in (BAND, STABLE_BAND) else {}),
+                **({"stable": dict(cfg["stable"])} if name in stable_fits else {}),
+                **({"stability_models": stability_models} if name in stable_fits else {}),
                 "wall_seconds": round(time.perf_counter() - started, 1),
             },
         )
         partials[name] = partial
     print(json.dumps(scores, indent=1))
-    for checks in (voi_checks, reduce_checks):
+    stable_rows = [
+        {k: v for k, v in f.items() if not k.startswith("_") and k != "train_oof"}
+        for fits in stable_fits.values()
+        for f in fits
+    ]
+    for checks in (voi_checks, reduce_checks, *band_checks.values(), stable_rows):
         if checks:
             print(pd.DataFrame(checks).to_string(index=False))
 
@@ -620,6 +1178,7 @@ def main(
             scores=scores[name],
             note=cfg["note"],
             source_run=str(cfg["source_run"]),
+            eval_part=EVAL_PART if final else "dev",
         )
         for name, run_id in ids.items()
     }

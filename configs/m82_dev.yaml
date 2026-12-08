@@ -1,0 +1,71 @@
+# M8-2 calibration, burden and explanations on dev (issue #98 A, C, D; plan
+# docs/plans/m8-2-calibration-usability.md; ADR-0013). Read by sepsis.eval.m82:
+#   uv run python -m sepsis.eval.m82 configs/m82_dev.yaml
+# Dev patients only (the test parts stay locked). Analysis: writes experiments/runs/<id>/, no LOG
+# row. Unknown keys are refused. Every value here is project_assumption unless noted.
+
+id: m82-dev
+source_run: b2-001                 # the risk model: calibration, burden and explanations
+reference_runs: [b0-001, news-001] # burden and alarm measures only (rule references)
+
+# Patient bootstrap (sepsis.eval.bootstrap.bootstrap_measures; definitions in its docstring), the
+# same schema as configs/final_eval.yaml. Calibration measures are of the display probability, so
+# the rank measures (auroc, auprc) are refused here (a mix row is mapped by its own fold's Platt
+# map); they come from `rank_measures` below, on the raw scores.
+# resamples 500, not the final 2000: the calibration slope and intercept cost ~0.35 s per resample
+# on a dev eval side (~600k hours; measured on synthetic data), so 4 setups take ~12 min. Dev
+# numbers are descriptive; the final 2000 stay in configs/final_eval.yaml.
+bootstrap:
+  resamples: 500
+  level: 0.95
+  seed: 0
+  measures:
+    - utility
+    - patient_sensitivity
+    - patient_specificity
+    - patient_ppv
+    - false_alarm_hours_per_patient_day
+    - calibration_intercept
+    - calibration_slope
+    - brier
+    - scaled_brier
+  paired: []
+  reliability_bins: 10
+  ici_lowess: {frac: 0.75, delta: 0.005, it: 0}   # as configs/final_eval.yaml
+# AUROC and AUPRC on the raw scores (the run's own ranking, as the scorer's), every run, setup and
+# mix hospital, on the same draws as the measures above.
+rank_measures: [auroc, auprc]
+# The reference runs get only these (alarm measures: matrix products, seconds).
+reference_measures:
+  - utility
+  - patient_sensitivity
+  - patient_specificity
+  - patient_ppv
+  - false_alarm_hours_per_patient_day
+
+# Secondary operating point, as configs/final_eval.yaml (3 of 5, SepsisAI, Gupta et al. 2024).
+persistence: {alarms: 3, window_rows: 5}
+
+# Utility calibration of the raw score: equal-count bins of the scored hours.
+utility_bins: 20
+
+explain:
+  k: 5                  # drivers on an alarm card, and changed drivers since the previous row
+  deletion_k: 5         # features set to NaN in the deletion test (top-k and random-k)
+  random_repeats: 5     # random-k draws per alarm hour
+  seed: 0
+  additivity_atol: 1.0e-6   # contributions + bias = raw score, and the hour-to-hour residual
+
+# Example cards for 4 dev patients, picked by fixed rules (sepsis.explain.demo; ties to the lowest
+# patient id). The selection names the rule of each category and must equal the code's RULES.
+demo:
+  setup: A_to_B                 # one model (a cross-hospital setup), so every card is one fit's
+  max_cards_per_patient: 6      # alarm cards at the patient's first alarm hours
+  flip_search_max_patients: 300 # alarmed patients (by id) searched for a flipping drop what-if
+  selection:
+    early_catch: largest_lead       # detected septic patient with the largest lead
+    miss: highest_max_score         # septic, not detected, highest score over the stay
+    false_alarm: most_alarm_hours   # non-septic patient with the most alarm hours
+    drop_flip: first_by_id          # first alarmed patient whose drop what-if flips the alarm
+
+note: "M8-2 on dev: calibration (A), burden (C), alarm and lab cards with offline checks (D)"

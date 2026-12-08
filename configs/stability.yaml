@@ -1,0 +1,85 @@
+# Lab skip review (M9-1, ADR-0014). Read by sepsis.replay.clinical (evaluation only: it reads the
+# record, never feeds a policy).
+#
+# critical: a skipped draw (a drawn panel the reduction policy did not request at its row) whose
+# recorded value was critical. `critical_missed_share` = critical skipped draws / skipped draws.
+#   - lactate: the recorded Lactate at the draw's row is at or above `at_or_above`.
+#   - sofa_rise: for each listed SOFA component (names of configs/features.yaml thresholds.sofa,
+#     whose cut points are used; never duplicated here), the recorded value at the draw's row
+#     scores at least `min_points` more than the last value the replay view showed at that row
+#     (a component with nothing shown scores 0, as in PartialSOFA, ADR-0002).
+critical:
+  lactate:
+    column: Lactate
+    at_or_above: 4.0     # mmol/L
+    # provenance: external_spec (SSC hour-1 bundle / SEP-1: lactate >= 4 mmol/L triggers 30 mL/kg
+    # crystalloid). Not yet checked word for word against the source text, so tagged
+    # project_assumption until it is (ADR-0003 provenance rules).
+    provenance: project_assumption
+  sofa_rise:
+    components: [renal, liver, coagulation]   # Creatinine, Bilirubin_total, Platelets
+    min_points: 1
+    provenance: project_assumption
+
+# The stability target of STABLE (M9-1 Tier 2, ADR-0014; read by sepsis.labels.stability, a label,
+# never a feature). A draw (patient, row t, panel P) is stable iff every lab of P recorded at t has
+# an earlier recorded value of that lab and |x_t - x_prev| <= max(abs_tol[lab], relative_tol x
+# |x_prev|). A first draw is never stable. In replay the same rule is applied against the last
+# value the replay showed (the reported train/apply mismatch).
+#
+# Fixed from clinical sense before looking at the data (never fitted): each abs_tol is about the
+# smallest change a clinician would act on or that exceeds assay imprecision (typical reference
+# change values), in the units of the PhysioNet/CinC 2019 data description; relative_tol 10% covers
+# large values, where analytical and within-subject variation scale with the value.
+stable:
+  relative_tol: 0.10
+  abs_tol:
+    Lactate: 0.5           # mmol/L; a lactate change of 0.5 is clinically noted, below 4 critical
+    pH: 0.03               # blood-gas precision about 0.01; 0.03 a meaningful acid-base shift
+    PaCO2: 3               # mmHg
+    BaseExcess: 2          # mmol/L
+    SaO2: 2                # %
+    FiO2: 0.05             # fraction; one ventilator step
+    BUN: 3                 # mg/dL
+    Creatinine: 0.2        # mg/dL; below KDIGO's 0.3 mg/dL AKI rise, so that rise is not stable
+    Glucose: 15            # mg/dL
+    Potassium: 0.3         # mmol/L
+    Chloride: 3            # mmol/L
+    HCO3: 2                # mmol/L
+    Calcium: 0.3           # mg/dL
+    Magnesium: 0.2         # mg/dL
+    Phosphate: 0.3         # mg/dL
+    WBC: 1.0               # 10^3/uL
+    Hgb: 0.5               # g/dL; below a 1 g/dL drop that would prompt action
+    Hct: 1.5               # %
+    Platelets: 20          # 10^3/uL; SOFA bands are 150/100/50/20
+    AST: 10                # IU/L
+    Alkalinephos: 10       # IU/L
+    Bilirubin_total: 0.3   # mg/dL; SOFA's first band starts at 1.2
+    Bilirubin_direct: 0.2  # mg/dL
+    PTT: 3                 # seconds
+    Fibrinogen: 30         # mg/dL
+    TroponinI: 0.01        # ng/mL; about the 99th-percentile scale of older assays
+  provenance: project_assumption
+
+# The stability models of STABLE / STABLE_BAND (sepsis.replay.stability_fit): per panel a LightGBM
+# classifier of `stable` on the draw feature rows (configs/voi_draws.yaml, not base-masked), fitted
+# per fit on the training side only. B2's regularised settings (configs/b2_lightgbm.yaml, as
+# configs/voi_policy.yaml), untuned; seeds and determinism are set by the code.
+model:
+  seed: 0
+  classifier:
+    n_estimators: 100
+    learning_rate: 0.1
+    max_depth: 6
+    num_leaves: 41
+    min_child_samples: 173
+    min_child_weight: 35
+    reg_alpha: 100
+    reg_lambda: 20
+    subsample: 0.48
+    colsample_bytree: 0.59
+  # ICI / E50 / E90 of P(stable) in stability_check.json: LOWESS of `stable` on P(stable), the
+  # settings of configs/final_eval.yaml (bootstrap.ici_lowess).
+  ici_lowess: {frac: 0.75, delta: 0.005, it: 0}
+  provenance: project_assumption

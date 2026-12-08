@@ -398,7 +398,7 @@ def main(
         "dirty": dirty,
         "date": date.today().isoformat(),
         "command": " ".join([Path(sys.argv[0]).name, *(argv or sys.argv[1:])]),
-        "versions": run_experiment._versions(),
+        "versions": run_experiment.versions(),
         "inner_models": len(scorers),
         "refit_check": checks,
         "rows": {setup: len(table) for setup, table in tables.items()},

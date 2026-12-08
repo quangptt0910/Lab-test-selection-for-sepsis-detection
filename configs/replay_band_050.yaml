@@ -1,0 +1,16 @@
+# M9-1 Tier 1 (ADR-0014): BAND_SKIP on b2-001's models. At each clinician draw row t, keep every
+# drawn panel iff |score_t - threshold| <= delta, else skip them all (per patient-hour).
+#   uv run python -m sepsis.replay.run_policies configs/replay_band_050.yaml
+# delta per fit = the (1 - q)-quantile of |out-of-fold score - frozen threshold| over the fit's
+# training draw rows (mix: per outer fold), so about a share q of them is skipped.
+# Batch: .\scripts\run_m91.ps1 -Batch band
+
+source_run: b2-001          # experiments/runs/<source_run>/ must exist
+
+policies:
+  BAND_SKIP: r-band-002
+
+band:
+  drop_share: 0.5            # q, the training skip share. provenance: project_assumption (grid)
+
+note: "M9-1 band skip, drop share 0.5"

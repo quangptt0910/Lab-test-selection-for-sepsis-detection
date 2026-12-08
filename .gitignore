@@ -4,6 +4,8 @@
 /data/splits/*
 !/data/splits/split.csv
 /experiments/runs/
+/experiments/logs/
+/experiments/LOG.md.lock
 # Reference papers and the teams' submitted code: contain model files and a patient file
 /papers/
 *.parquet
@@ -33,3 +35,6 @@ uv.lock
 /docs/Report_on_risk_models.pdf
 
 /figures/
+
+# Local plan, not committed
+docs/plans/m9-1-edc-minimal.md

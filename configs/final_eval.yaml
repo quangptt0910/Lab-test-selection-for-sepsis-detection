@@ -1,0 +1,111 @@
+# Final evaluation (M8-1, issue #66; plan docs/plans/m8-1-final-evaluation.md; ADR-0004 §4).
+# Run once, from the tagged commit, by the head chef only after the owner's yes for the tag:
+#   uv run python -m sepsis.eval.final_eval configs/final_eval.yaml
+# Checked by sepsis.eval.final_eval: unknown keys are refused. Do not change after the tag.
+
+# HEAD must carry this tag and the tree must be clean (experiments/LOG.md excepted).
+tag: final-eval-v1
+
+# Before any test patient is loaded, this run's A_to_B and B_to_A models are refit on dev and must
+# reproduce its stored dev predictions (sepsis.eval.refit.check_against_run).
+reference_run: b2-001
+
+# Each run refits an experiment config on dev and scores the test parts: A-dev -> B-test,
+# B-dev -> A-test, and one pooled mix model (A-dev + B-dev, one threshold) -> A-test and B-test.
+# Ids start with "final-" and are never reused (a LOG id is refused). `reference`: the dev run whose
+# stored config.yaml the experiment config must equal (except id, note, hypothesis) and whose
+# resolved/eval_grid.yaml must equal configs/eval.yaml's threshold grid.
+runs:
+  - id: final-b2-s0
+    config: configs/b2_lightgbm.yaml
+    reference: b2-001
+    note: "primary result: b2-001's config (seed 0) refit on dev"
+  - id: final-b2-s1
+    config: configs/b2_011_seed1.yaml
+    reference: b2-011
+    note: "seed 1 of b2-001's config: spread only, nothing is chosen from it"
+  - id: final-b2-s2
+    config: configs/b2_012_seed2.yaml
+    reference: b2-012
+    note: "seed 2 of b2-001's config: spread only, nothing is chosen from it"
+  - id: final-b0
+    config: configs/b0_rules.yaml
+    reference: b0-001
+    note: "B0 rule reference for the paired B2 - B0 CI"
+  - id: final-news
+    config: configs/news_rules.yaml
+    reference: news-001
+    note: "partial NEWS2 reference: tuned threshold; fixed trigger >= 5 in operating_points"
+
+# Patient bootstrap of the saved test outputs (sepsis.eval.bootstrap.bootstrap_measures, computed
+# afterwards from the run folders; fixed here, before the tag and before any test number is seen).
+# Resamples are stratified by septic; every measure and both runs of a paired difference use the
+# same draws. Percentile CIs over the finite draws (undefined draws dropped and counted).
+# Definitions in the module docstring of sepsis.eval.bootstrap.
+bootstrap:
+  resamples: 2000
+  level: 0.95
+  seed: 0
+  measures:                        # CI measures; NNE = 1 / PPV from the PPV bounds (no CI of its own)
+    - utility
+    - auroc
+    - auprc
+    - patient_sensitivity          # detected: first alarm with dt >= dt_early has dt <= dt_late
+    - patient_specificity          # non-septic patients never alarmed
+    - patient_ppv                  # detected septic / every alarmed patient (septic or not)
+    - false_alarm_hours_per_patient_day  # alarm hours of non-septic patients / their days
+    - calibration_intercept        # of the frozen Platt display probability, scored hours only
+    - calibration_slope
+    - brier
+    - scaled_brier
+  paired: [utility, auroc, auprc, patient_sensitivity]   # B2 - B0 on the same draws
+  reliability_bins: 10             # point-only reliability curve, equal-count bins (project_assumption)
+  # Point-only ICI / E50 / E90 (Austin & Steyerberg 2019): LOWESS of the label on the display
+  # probability over the scored hours (statsmodels.nonparametric.lowess, local linear), then the
+  # mean / median / 90th percentile of |smoothed - predicted|. project_assumption, fixed before the
+  # tag, never tuned:
+  #   frac 0.75: the default span of R's loess(), which the paper's code uses (R fits local
+  #     quadratics, statsmodels local lines);
+  #   delta 0.005 (probability units): hours within 0.005 of the last fitted one are linearly
+  #     interpolated, so at most ~200 local fits over [0, 1]; ~0.8 s on 400k synthetic hours;
+  #   it 0: no robustness iterations (R's loess default family "gaussian"); down-weighting
+  #     "outlying" 0/1 labels would bias the curve of a binary outcome.
+  ici_lowess: {frac: 0.75, delta: 0.005, it: 0}
+
+# Secondary operating points (M8-1 slice 4), computed afterwards from the saved test outputs and
+# scored by the official scorer and the same bootstrap draws (bootstrap_measures(secondary=...));
+# reported next to the primary alarm, never replacing it. Nothing is refit or tuned
+# (sepsis.eval.operating_points). Fixed before the tag.
+operating_points:
+  # Alert persistence: an alert at row t when at least `alarms` of rows t - window_rows + 1 ... t
+  # are alarms (rows, ADR-0005; at the stay start only the rows that exist). 3 of 5 from SepsisAI
+  # (Gupta et al. 2024, PLOS Digit Health). project_assumption, never tuned. Reported on dev for
+  # b2-001 first: uv run python -m sepsis.eval.operating_points b2-001
+  persistence: {alarms: 3, window_rows: 5}
+  # NEWS2's clinical trigger (Royal College of Physicians 2017; external_spec): alarm when the
+  # score is >= 5, inclusive, unlike the tuned alarm score > threshold (ADR-0007). On the integer
+  # NEWS score, >= 5 equals > 4. Applied to the saved scores of `run` only.
+  news_trigger: {run: final-news, score_at_least: 5}
+
+# The test-side analysis (M8-1 slice 5), from the finished final run folders; nothing is refit,
+# tuned or loaded as a model. Fixed before the tag (sepsis.eval.final_report):
+#   uv run python -m sepsis.eval.final_report configs/final_eval.yaml
+# Writes experiments/runs/<id>/ (gitignored, via <id>.partial); analysis, no LOG row.
+report:
+  id: final-report
+  # Every bootstrap.measure but the rank measures on the display probability (its stored Platt
+  # map), the rank measures on the raw score; the persistence alert as a secondary point; burden,
+  # ICI / E50 / E90, reliability and utility calibration.
+  primary: final-b2-s0
+  # Utility and AUROC from scores.json; seed spread = max - min, beside the CIs, never mixed in.
+  seed_repeats: [final-b2-s0, final-b2-s1, final-b2-s2]
+  # The alarm measures (sepsis.eval.bootstrap.ALARM_MEASURES of bootstrap.measures) and the rank
+  # measures on the same draws; operating_points.news_trigger.run gets its fixed trigger too.
+  references: [final-b0, final-news]
+  paired_reference: final-b0       # paired primary - reference of bootstrap.paired
+  replay_none: final-r-none        # NONE on the primary run: utility and labs per patient-day
+  rank_measures: [auroc, auprc]    # on the raw scores (the run's own ranking, as the scorer's)
+  utility_bins: 20                 # utility calibration: equal-count bins, as configs/m82_dev.yaml
+  # Dev numbers beside the test numbers (descriptive): each run's `reference` run (scores.json),
+  # and this M8-2 dev analysis (measures.json) when it exists.
+  dev_measures: m82-dev
