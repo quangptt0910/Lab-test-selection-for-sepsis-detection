@@ -60,6 +60,18 @@ on a clean tree with every config and source file tracked (`--allow-dirty` does 
 source run's models are refit on dev exactly as the final run fitted them (`final_plans`, checked
 against its stored test predictions); test patients are loaded only to be replayed and scored.
 A final source run is never replayed without the flag.
+
+The M9-2 addendum (`docs/plans/m9-2-band-test-addendum.md`): a second, pre-registered use of the
+test parts (ADR-0004) for the action layer. A final replay that sets `addendum: m9-2` and names
+that plan (`addendum_plan`) may run KEEP_ALL, BAND_SKIP and RANDOM_DROP (and nothing else), still
+with `final-` ids on a final source run, a clean tree and every config and source file tracked.
+Each addendum pins its runs (`ADDENDA`: the seven ids, each with its config file, policy and
+exact settings blocks, and the source run); anything else is refused. Instead of HEAD carrying
+the source run's tag, the tag must be an ancestor of HEAD and the plan file tracked and unchanged
+in the working tree. Unknown addenda are refused; an existing run folder is never overwritten.
+A final BAND replay carries the frozen δ of A_to_B and B_to_A (`band.frozen_delta`, r-band-002's
+`band_check.json`); a δ computed from the final source run's training-side out-of-fold scores
+that differs from it by more than `ATOL` stops the run. Mix δ is recorded only.
 """
 
 from __future__ import annotations
@@ -68,6 +80,7 @@ import argparse
 import dataclasses
 import json
 import shutil
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Collection, Mapping
@@ -165,13 +178,15 @@ POLICIES: dict[str, Callable[[Mapping[str, Any]], Policy]] = {
 CONFIG_KEYS = {"source_run", "policies", "note"}
 FINAL_KEY = "final_eval"  # optional: replay a final source run on the test parts (M8-1)
 FINAL_POLICIES = ("NONE",)
+ADDENDUM_KEY, ADDENDUM_PLAN_KEY = "addendum", "addendum_plan"  # optional, together, final only
 VOI = "VOI"  # fitted per setup and fold, so not a POLICIES factory
 VOI_KEYS = {"targets_config", "policy_config"}  # plus exactly one of LAMBDA_KEYS
 LAMBDA_KEYS = ("lambda", "lambda_quantile")
 REDUCE, RANDOM_DROP = "REDUCE", "RANDOM_DROP"  # need the `reduce` block (ADR-0012)
 REDUCE_KEYS = {"targets_config", "policy_config", "drop_share", "seed"}
 BAND = "BAND_SKIP"  # needs the `band` block (M9-1, ADR-0014)
-BAND_KEYS = {"drop_share"}  # required; `side` is optional (BAND_SIDES, default "both")
+BAND_KEYS = {"drop_share"}  # required; `side` and `frozen_delta` are optional
+FROZEN_DELTA_KEY = "frozen_delta"  # setup -> δ that a final BAND fit must reproduce (M9-2)
 # Policies that reveal with a look-back of 1 row (`lookback_rows`, ADR-0012): every reveal must be
 # a requested draw at its own row (`draw_reveal_check`), and their scores carry the skip safety.
 STABLE, STABLE_BAND = "STABLE", "STABLE_BAND"  # need the `stable` block (M9-1 Tier 2)
@@ -180,6 +195,103 @@ STABILITY_CONFIG = Path("configs/stability.yaml")  # `stable` tolerances and the
 ONE_ROW = ("KEEP_ALL", RANDOM_DROP, REDUCE, BAND, STABLE, STABLE_BAND)
 SCORE_KEYS = ("A_to_B", "B_to_A", "mix_A", "mix_B")  # the LOG's four results, in order
 ATOL = 1e-9
+CROSS_SETUPS = ("A_to_B", "B_to_A")  # the setups whose final δ must equal the frozen one
+
+
+@dataclasses.dataclass(frozen=True)
+class AddendumRun:
+    """One pre-registered run of an addendum: its policy, its committed config and that config's
+    settings blocks (`band`, `reduce`, ...; none for KEEP_ALL), exactly."""
+
+    policy: str
+    config: str
+    blocks: Mapping[str, Mapping[str, Any]]
+
+
+@dataclasses.dataclass(frozen=True)
+class Addendum:
+    """A pre-registered second use of the test parts (ADR-0004): its committed plan, the final
+    source run it replays and its runs (id -> `AddendumRun`), nothing else."""
+
+    plan: str
+    source_run: str
+    runs: Mapping[str, AddendumRun]
+
+    @property
+    def policies(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(run.policy for run in self.runs.values()))
+
+
+SETTINGS_BLOCKS = ("voi", "reduce", "band", "stable")
+
+
+def _m92_random(config: str, drop_share: float, seed: int) -> AddendumRun:
+    """RANDOM_DROP's `reduce` block as on dev (`configs/replay_red_00N.yaml`)."""
+    block = {
+        "targets_config": "configs/voi_draws.yaml",
+        "policy_config": "configs/voi_policy_006.yaml",
+        "drop_share": drop_share,
+        "seed": seed,
+    }
+    return AddendumRun(RANDOM_DROP, config, {"reduce": block})
+
+
+# M9-2 (docs/plans/m9-2-band-test-addendum.md): the frozen settings, copied from the plan, the dev
+# runs r-keep-001, r-band-002 (its band_check.json δ) and r-rnd-001..005. Pinned here so a config
+# edited after the plan's commit cannot replay anything else.
+ADDENDA = {
+    "m9-2": Addendum(
+        plan="docs/plans/m9-2-band-test-addendum.md",
+        source_run="final-b2-s0",
+        runs={
+            "final-r-keep": AddendumRun("KEEP_ALL", "configs/replay_final_keep.yaml", {}),
+            "final-r-band": AddendumRun(
+                BAND,
+                "configs/replay_final_band.yaml",
+                {
+                    "band": {
+                        "drop_share": 0.5,
+                        "side": "both",
+                        FROZEN_DELTA_KEY: {
+                            "A_to_B": 0.04088062621393141,
+                            "B_to_A": 0.05432448608517594,
+                        },
+                    }
+                },
+            ),
+            "final-r-rnd-s0": _m92_random("configs/replay_final_rnd_s0.yaml", 0.5, 0),
+            "final-r-rnd-s1": _m92_random("configs/replay_final_rnd_s1.yaml", 0.5, 1),
+            "final-r-rnd-s2": _m92_random("configs/replay_final_rnd_s2.yaml", 0.5, 2),
+            "final-r-rnd-025": _m92_random("configs/replay_final_rnd_025.yaml", 0.25, 0),
+            "final-r-rnd-075": _m92_random("configs/replay_final_rnd_075.yaml", 0.75, 0),
+        },
+    ),
+}
+AncestorCheck = Callable[[str], bool]  # is the tag an ancestor of HEAD?
+UnchangedCheck = Callable[[Path], bool]  # tracked, and unchanged in the working tree?
+
+
+def tag_is_ancestor(tag: str) -> bool:
+    """`git merge-base --is-ancestor <tag> HEAD`: False for a tag that is not, or not known."""
+    out = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", tag, "HEAD"], capture_output=True, text=True
+    )
+    return out.returncode == 0
+
+
+def file_unchanged(path: Path) -> bool:
+    """The file is tracked by git and unchanged in the working tree (no staged or unstaged change
+    against HEAD). Its history is in git; this checks only that the file read now is the
+    committed one."""
+    tracked = subprocess.run(
+        ["git", "ls-files", "--error-unmatch", "--", str(path)], capture_output=True, text=True
+    )
+    if tracked.returncode != 0:
+        return False
+    diff = subprocess.run(
+        ["git", "diff", "--quiet", "HEAD", "--", str(path)], capture_output=True, text=True
+    )
+    return diff.returncode == 0
 
 
 def load_replay_config(path: Path) -> dict[str, Any]:
@@ -202,6 +314,16 @@ def check_replay_config(cfg: Any, path: Path) -> dict[str, Any]:
     wanted |= {FINAL_KEY} & set(cfg)
     if FINAL_KEY in cfg and not isinstance(cfg[FINAL_KEY], bool):
         raise ValueError(f"{path}: {FINAL_KEY} must be true or false")
+    addendum = {ADDENDUM_KEY, ADDENDUM_PLAN_KEY} & set(cfg)
+    if addendum:
+        if addendum != {ADDENDUM_KEY, ADDENDUM_PLAN_KEY} or cfg.get(FINAL_KEY) is not True:
+            raise ValueError(
+                f"{path}: {ADDENDUM_KEY} and {ADDENDUM_PLAN_KEY} come together, and only with "
+                f"{FINAL_KEY}: true"
+            )
+        if not all(isinstance(cfg[k], str) and cfg[k] for k in addendum):
+            raise ValueError(f"{path}: {ADDENDUM_KEY} and {ADDENDUM_PLAN_KEY} must be strings")
+        wanted |= addendum
     if set(cfg) != wanted:
         raise ValueError(
             f"{path}: the replay config needs exactly the keys {sorted(wanted)} "
@@ -254,8 +376,23 @@ def _check_reduce_block(block: Any, path: Path) -> None:
 
 
 def _check_band_block(block: Any, path: Path) -> None:
-    if not isinstance(block, dict) or not BAND_KEYS <= set(block) <= BAND_KEYS | {"side"}:
-        raise ValueError(f"{path}: band needs the keys {sorted(BAND_KEYS)} and optionally side")
+    optional = {"side", FROZEN_DELTA_KEY}
+    if not isinstance(block, dict) or not BAND_KEYS <= set(block) <= BAND_KEYS | optional:
+        raise ValueError(
+            f"{path}: band needs the keys {sorted(BAND_KEYS)} and optionally {sorted(optional)}"
+        )
+    if FROZEN_DELTA_KEY in block:
+        frozen = block[FROZEN_DELTA_KEY]
+        if (
+            not isinstance(frozen, dict)
+            or not frozen
+            or not set(frozen) <= set(CROSS_SETUPS)
+            or any(isinstance(v, bool) or not isinstance(v, int | float) for v in frozen.values())
+            or any(v < 0 for v in frozen.values())
+        ):
+            raise ValueError(
+                f"{path}: band.{FROZEN_DELTA_KEY} maps setups of {list(CROSS_SETUPS)} to a δ >= 0"
+            )
     q = block["drop_share"]
     if isinstance(q, bool) or not isinstance(q, int | float) or not 0 < q < 1:
         raise ValueError(f"{path}: band.drop_share must be in (0, 1), got {q!r}")
@@ -575,8 +712,11 @@ def band_policy_factory(
     panels: Mapping[str, Any],
     checks: list[dict[str, Any]],
     side: str = "both",
+    frozen_delta: float | None = None,
 ) -> Callable[[ReplayModel], BandSkipPolicy]:
-    """BAND_SKIP per fit (M9-1, ADR-0014): δ from the fit's training side only.
+    """BAND_SKIP per fit (M9-1, ADR-0014): δ from the fit's training side only. With
+    `frozen_delta` (a final BAND replay, M9-2) a δ that differs from it by more than `ATOL` is
+    refused (`RunRefusedError`) before the fit replays anything.
 
     The distances (`side`, `band_distance`) of the out-of-fold score from the fit's frozen
     threshold at the fit's training draw
@@ -598,6 +738,11 @@ def band_policy_factory(
             side=side,
         )
         delta = delta_for_skip_share(distances, drop_share)
+        if frozen_delta is not None and not abs(delta - frozen_delta) <= ATOL:
+            raise RunRefusedError(
+                f"{item.setup}: band delta {delta!r} differs from the frozen delta "
+                f"{frozen_delta!r} by more than {ATOL}"
+            )
         skip = band_train_skip_share(distances, delta)
         print(
             f"[replay] {item.setup} outer {item.outer_fold}: band delta {delta:.6g} ({side}), "
@@ -614,6 +759,7 @@ def band_policy_factory(
                 "delta": delta,
                 "train_draw_rows": len(distances),
                 "train_skip_share": skip,
+                **({"frozen_delta": frozen_delta} if frozen_delta is not None else {}),
             }
         )
         return BandSkipPolicy(item.threshold, delta, panels, side=side)
@@ -840,9 +986,12 @@ def check_final_replay(
     dirty: bool,
     tag_check: TagCheck,
     untracked_check: UntrackedCheck,
+    ancestor_check: AncestorCheck = tag_is_ancestor,
+    unchanged_check: UnchangedCheck = file_unchanged,
 ) -> str | None:
     """Refuse a replay that must not touch the test parts. Returns the source run's tag for a
-    final replay, None for a dev replay (whose source must not be a final run)."""
+    final replay, None for a dev replay (whose source must not be a final run). A final replay
+    with an addendum follows `check_addendum` instead of the NONE-only rule."""
     meta_path = source_dir / "meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
     final_source = meta.get("eval") == EVAL_PART
@@ -856,6 +1005,16 @@ def check_final_replay(
         raise RunRefusedError(
             f"{FINAL_KEY} needs a final source run (eval {EVAL_PART!r}, id {ID_PREFIX}...); "
             f"{source_dir.name} is not one"
+        )
+    if ADDENDUM_KEY in cfg:
+        return check_addendum(
+            cfg,
+            str(meta.get("tag")),
+            config_path,
+            dirty=dirty,
+            untracked_check=untracked_check,
+            ancestor_check=ancestor_check,
+            unchanged_check=unchanged_check,
         )
     others = sorted(set(cfg["policies"]) - set(FINAL_POLICIES))
     if others:
@@ -875,6 +1034,86 @@ def check_final_replay(
             "commit"
         )
     return tag
+
+
+def check_addendum(
+    cfg: Mapping[str, Any],
+    tag: str,
+    config_path: Path,
+    *,
+    dirty: bool,
+    untracked_check: UntrackedCheck,
+    ancestor_check: AncestorCheck,
+    unchanged_check: UnchangedCheck,
+) -> str:
+    """The rule of a pre-registered addendum (`ADDENDA`) on a final source run with tag `tag`:
+    its plan and policies only, `final-` ids, only its pinned runs with their pinned config files
+    and settings (`check_pinned_runs`), a clean tree, the tag an ancestor of HEAD, the plan
+    tracked and unchanged in the working tree, every config and source file tracked; a BAND replay
+    carries the frozen δ of every cross-hospital setup. Returns the tag."""
+    name = cfg[ADDENDUM_KEY]
+    if name not in ADDENDA:
+        raise RunRefusedError(f"unknown addendum {name!r}; known: {sorted(ADDENDA)}")
+    addendum = ADDENDA[name]
+    if Path(cfg[ADDENDUM_PLAN_KEY]).as_posix() != addendum.plan:
+        raise RunRefusedError(
+            f"addendum {name!r} is pre-registered by {addendum.plan}, not {cfg[ADDENDUM_PLAN_KEY]}"
+        )
+    others = sorted(set(cfg["policies"]) - set(addendum.policies))
+    if others:
+        raise RunRefusedError(
+            f"addendum {name!r} replays only {list(addendum.policies)}, not {others}"
+        )
+    bad_ids = sorted(str(i) for i in cfg["policies"].values() if not str(i).startswith(ID_PREFIX))
+    if bad_ids:
+        raise RunRefusedError(f"final replay ids must start with {ID_PREFIX!r}: {bad_ids}")
+    check_pinned_runs(cfg, addendum, name, config_path)
+    if BAND in cfg["policies"]:
+        frozen = cfg["band"].get(FROZEN_DELTA_KEY) or {}
+        if set(frozen) != set(CROSS_SETUPS):
+            raise RunRefusedError(
+                f"a final BAND replay needs band.{FROZEN_DELTA_KEY} for {list(CROSS_SETUPS)}"
+            )
+    if dirty:
+        raise RunRefusedError("the git tree is dirty; a final replay runs on a clean tree")
+    if not ancestor_check(tag):
+        raise RunRefusedError(f"the source run's tag {tag!r} is not an ancestor of HEAD")
+    if not unchanged_check(Path(addendum.plan)):
+        raise RunRefusedError(
+            f"the addendum plan {addendum.plan} must be tracked and unchanged in the working tree"
+        )
+    untracked = untracked_check([config_path])
+    if untracked:
+        raise RunRefusedError(
+            f"untracked files {untracked}: every config and source file must be committed"
+        )
+    return tag
+
+
+def check_pinned_runs(
+    cfg: Mapping[str, Any], addendum: Addendum, name: str, config_path: Path
+) -> None:
+    """Refuse an addendum replay that is not exactly its pinned runs: every run id pinned, under
+    its pinned policy, read from its pinned config file, with exactly its pinned settings blocks,
+    on the pinned source run."""
+    if str(cfg["source_run"]) != addendum.source_run:
+        raise RunRefusedError(
+            f"addendum {name!r} replays {addendum.source_run}, not {cfg['source_run']}"
+        )
+    for policy, run_id in cfg["policies"].items():
+        pinned = addendum.runs.get(str(run_id))
+        if pinned is None or pinned.policy != policy:
+            raise RunRefusedError(
+                f"{policy}: {run_id} is not a pinned run of addendum {name!r} "
+                f"({ {i: r.policy for i, r in addendum.runs.items()} })"
+            )
+        if Path(config_path).resolve() != Path(pinned.config).resolve():
+            raise RunRefusedError(f"{run_id} is pinned to {pinned.config}, not {config_path}")
+        settings = {k: cfg[k] for k in SETTINGS_BLOCKS if k in cfg}
+        if settings != pinned.blocks:
+            raise RunRefusedError(
+                f"{run_id}: settings {settings} differ from the pinned {dict(pinned.blocks)}"
+            )
 
 
 def load_final_replay_data(
@@ -913,6 +1152,8 @@ def main(
     git_check: GitCheck = git_state,
     tag_check: TagCheck = head_tags,
     untracked_check: UntrackedCheck = untracked_files,
+    ancestor_check: AncestorCheck = tag_is_ancestor,
+    unchanged_check: UnchangedCheck = file_unchanged,
 ) -> int:
     """Replay, score, check and log. The keyword arguments exist for tests only."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -977,6 +1218,8 @@ def main(
         dirty=dirty,
         tag_check=tag_check,
         untracked_check=untracked_check,
+        ancestor_check=ancestor_check,
+        unchanged_check=unchanged_check,
     )
     final = tag is not None
     if dirty and not args.allow_dirty:
@@ -1045,6 +1288,7 @@ def main(
                 block = cfg["reduce"]
                 policy = RandomDropPolicy(float(block["drop_share"]), int(block["seed"]), panels)
             elif name == BAND:
+                frozen = cfg["band"].get(FROZEN_DELTA_KEY, {}).get(setup)
                 policy = band_policy_factory(
                     source_dir,
                     setup,
@@ -1053,6 +1297,7 @@ def main(
                     panels,
                     band_checks[BAND],
                     side=band_side(cfg["band"]),
+                    frozen_delta=None if frozen is None else float(frozen),
                 )
             elif name in (STABLE, STABLE_BAND):
                 assert stable_inputs is not None and stable_table is not None
@@ -1134,6 +1379,7 @@ def main(
                 "source_run": cfg["source_run"],
                 "eval": EVAL_PART if final else "dev",
                 **({"tag": tag} if final else {}),
+                **{k: cfg[k] for k in (ADDENDUM_KEY, ADDENDUM_PLAN_KEY) if k in cfg},
                 "sha": sha,
                 "dirty": dirty,
                 "date": today,

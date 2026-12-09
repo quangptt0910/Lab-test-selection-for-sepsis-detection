@@ -21,6 +21,13 @@
 The windows are the official utility's (`configs/labels.yaml`); dt counts rows from t_sepsis.
 These read the record and the labels, like the scorer: evaluation only, never in `sepsis.action`
 or `sepsis.features`. The CLI reads finished run folders and prints; it writes nothing.
+
+A run is backfilled on the record it scored: the dev part, or the test parts for a final run
+(its own `meta.json`, or that of the source run it replays, says eval `test`). The test record
+is loaded (`final_eval=True`) only for a replay of a pre-registered addendum (its own `meta.json`
+carries `addendum` in `TEST_RECORD_ADDENDA`: M9-2, `docs/plans/m9-2-band-test-addendum.md`), on a
+clean tree with every config and source file tracked; any other final run is refused
+(`FinalRecordRefusedError`) before any record is loaded.
 """
 
 from __future__ import annotations
@@ -51,6 +58,21 @@ KEYS = ["patient_id", "hour"]
 ANY = "ANY"
 SETUPS = ("A_to_B", "B_to_A", "mix")
 RUNS_DIR = Path("experiments/runs")
+# `meta.json` eval of a final run (`sepsis.eval.final_eval.EVAL_PART`; not imported: that module
+# imports this one through `sepsis.eval.operating_points`).
+FINAL_PART, DEV_PART = "test", "dev"
+# Addenda whose replays may be backfilled on the test record (`sepsis.replay.run_policies.ADDENDA`;
+# not imported: that module imports this one).
+TEST_RECORD_ADDENDA = ("m9-2",)
+ADDENDUM_KEY = "addendum"
+GitCheck = Callable[[], tuple[str, bool]]  # (short SHA, dirty)
+UntrackedCheck = Callable[[Sequence[Path]], list[str]]
+
+
+class FinalRecordRefusedError(RuntimeError):
+    """A backfill that must not read the test record."""
+
+
 STABILITY_CONFIG = Path("configs/stability.yaml")
 
 
@@ -428,29 +450,135 @@ def load_dev_record() -> tuple[pd.DataFrame, pd.DataFrame]:
     return hours.sort_values(KEYS, kind="stable").reset_index(drop=True), split
 
 
+def load_test_record() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The test patient-hours (whole records) and the split file's test rows: only for a final
+    run's backfill (M9-2 addendum, a pre-registered use of the test parts, ADR-0004)."""
+    split = load_project_split(part=FINAL_PART, final_eval=True)
+    hours = load_patient_hours(["A", "B"], split["patient_id"], final_eval=True)
+    return hours.sort_values(KEYS, kind="stable").reset_index(drop=True), split
+
+
+def _meta(folder: Path) -> dict[str, Any]:
+    path = Path(folder) / "meta.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def record_part(run_dir: Path, runs_dir: Path) -> str:
+    """`FINAL_PART` if the run or the source run it replays (`meta.json` `source_run`, under
+    `runs_dir`) is a final run (`meta.json` eval `test`), else `DEV_PART`. A named source run
+    that is missing is refused."""
+    meta = _meta(run_dir)
+    evals = [meta.get("eval")]
+    source = meta.get("source_run")
+    if source is not None:
+        folder = Path(runs_dir) / str(source)
+        if not folder.is_dir():
+            raise FileNotFoundError(f"source run folder {folder} not found ({source})")
+        evals.append(_meta(folder).get("eval"))
+    return FINAL_PART if FINAL_PART in evals else DEV_PART
+
+
+RecordLoader = Callable[[], tuple[pd.DataFrame, pd.DataFrame]]
+
+
+def _git_state() -> tuple[str, bool]:
+    from sepsis.eval.run_experiment import git_state  # resolved at call time: import cycle
+
+    return git_state()
+
+
+def _untracked_files(paths: Sequence[Path]) -> list[str]:
+    from sepsis.eval.final_eval import untracked_files  # resolved at call time: import cycle
+
+    return untracked_files(paths)
+
+
+def check_test_record(
+    folders: Mapping[str, Path], git_check: GitCheck, untracked_check: UntrackedCheck
+) -> None:
+    """Refuse (`FinalRecordRefusedError`) to backfill `folders` (run id -> run folder, all on the
+    test part) unless each is a replay of an addendum in `TEST_RECORD_ADDENDA` (its own
+    `meta.json`), the tree is clean and every config and source file is tracked."""
+    for run_id, folder in folders.items():
+        addendum = _meta(folder).get(ADDENDUM_KEY)
+        if addendum not in TEST_RECORD_ADDENDA:
+            raise FinalRecordRefusedError(
+                f"{run_id} is a final run but not a replay of a pre-registered addendum "
+                f"{list(TEST_RECORD_ADDENDA)} (its meta.json addendum: {addendum!r}); its clinical "
+                "metrics are never backfilled on the test record"
+            )
+    if git_check()[1]:
+        raise FinalRecordRefusedError("the git tree is dirty; the test record needs a clean tree")
+    untracked = untracked_check([])
+    if untracked:
+        raise FinalRecordRefusedError(
+            f"untracked files {untracked}: every config and source file must be committed"
+        )
+
+
+def backfill_runs(
+    run_ids: Sequence[str],
+    *,
+    root: Path = Path("."),
+    load: RecordLoader = load_dev_record,
+    load_test: RecordLoader = load_test_record,
+    git_check: GitCheck = _git_state,
+    untracked_check: UntrackedCheck = _untracked_files,
+) -> tuple[dict[str, dict[str, dict[str, float | None]]], dict[str, str]]:
+    """The `backfill` of each finished run, on the part it scored (`record_part`), and that part
+    per run: each part is loaded once, the test part only for addendum replays that pass
+    `check_test_record` (checked before any record is loaded). The keyword arguments exist for
+    tests only."""
+    runs_dir = Path(root) / RUNS_DIR
+    folders = {run_id: runs_dir / run_id for run_id in run_ids}
+    for run_id, folder in folders.items():
+        if not folder.is_dir():
+            raise FileNotFoundError(f"run folder {folder} not found ({run_id})")
+    parts = {run_id: record_part(folder, runs_dir) for run_id, folder in folders.items()}
+    on_test = {r: folders[r] for r, part in parts.items() if part == FINAL_PART}
+    if on_test:
+        check_test_record(on_test, git_check, untracked_check)
+    loaders = {DEV_PART: load, FINAL_PART: load_test}
+    panels = load_yaml(PANELS_CONFIG)
+    c = UtilityConstants.from_config(load_yaml(LABELS_CONFIG))
+    cleaning = load_yaml(CLEANING_CONFIG)
+    records = {}
+    for part in sorted(set(parts.values())):
+        hours, split = loaders[part]()
+        records[part] = (clean(hours, cleaning), split)
+    safety = load_skip_safety()
+    out = {}
+    for run_id, folder in folders.items():
+        record, split = records[parts[run_id]]
+        out[run_id] = backfill(folder, record, split, panels, c, safety)
+    return out, parts
+
+
 def main(
     argv: list[str] | None = None,
     *,
     root: Path = Path("."),
-    load: Callable[[], tuple[pd.DataFrame, pd.DataFrame]] = load_dev_record,
+    load: RecordLoader = load_dev_record,
+    load_test: RecordLoader = load_test_record,
+    git_check: GitCheck = _git_state,
+    untracked_check: UntrackedCheck = _untracked_files,
 ) -> int:
-    """Print the clinical metrics of finished runs. `root` and `load` exist for tests only."""
+    """Print the clinical metrics of finished runs, each on the part it scored (`record_part`).
+    The keyword arguments exist for tests only."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("run_ids", nargs="+")
     args = parser.parse_args(argv)
-    folders = {run_id: Path(root) / RUNS_DIR / run_id for run_id in args.run_ids}
-    for run_id, folder in folders.items():
-        if not folder.is_dir():
-            raise FileNotFoundError(f"run folder {folder} not found ({run_id})")
-    hours, split = load()
-    panels = load_yaml(PANELS_CONFIG)
-    c = UtilityConstants.from_config(load_yaml(LABELS_CONFIG))
-    record = clean(hours, load_yaml(CLEANING_CONFIG))
-    safety = load_skip_safety()
-    for run_id, folder in folders.items():
-        table = pd.DataFrame(backfill(folder, record, split, panels, c, safety))
-        print(f"\n== {run_id} ==")
-        print(table.to_string(float_format=lambda v: f"{v:.3f}"))
+    metrics, parts = backfill_runs(
+        args.run_ids,
+        root=root,
+        load=load,
+        load_test=load_test,
+        git_check=git_check,
+        untracked_check=untracked_check,
+    )
+    for run_id, table in metrics.items():
+        print(f"\n== {run_id} ({parts[run_id]} record) ==")
+        print(pd.DataFrame(table).to_string(float_format=lambda v: f"{v:.3f}"))
     return 0
 
 

@@ -664,6 +664,7 @@ UNLOCKERS = {
     "sepsis/eval/final_eval.py",
     "sepsis/replay/run_policies.py",
     "sepsis/eval/final_report.py",  # the test-side analysis: labels and cleaned records only
+    "sepsis/replay/clinical.py",  # M9-2: a final run's skip-safety backfill, on its test record
 }
 FORWARDER = "sepsis/data/splits.py"  # its loaders pass their own `final_eval` parameter on
 

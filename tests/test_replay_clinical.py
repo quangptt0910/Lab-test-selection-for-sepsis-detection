@@ -2,18 +2,26 @@
 record and labels like the scorer). Hand-built patient tables, windows from the official utility
 constants (dt_early -12, dt_late 3, external_spec)."""
 
+import json
+import shutil
+
 import numpy as np
 import pandas as pd
 import pytest
 
+from sepsis.eval.final_eval import EVAL_PART
 from sepsis.labels.utility import UtilityConstants
 from sepsis.replay.clinical import (
+    FINAL_PART,
+    TEST_RECORD_ADDENDA,
+    FinalRecordRefusedError,
     backfill,
     clinical_metrics,
     draw_kept_shares,
     lead_time,
     main,
     onset_agreement,
+    record_part,
 )
 
 C = UtilityConstants(
@@ -338,3 +346,180 @@ def test_the_backfill_cli_refuses_a_missing_run(tmp_path) -> None:
     record = _toy_record()
     with pytest.raises(FileNotFoundError, match="r-missing"):
         main(["r-missing"], root=tmp_path, load=lambda: (record, pd.DataFrame()))
+
+
+# --- Which record a run is backfilled on (M9-2: dev, or test for a final run) ---------------------
+
+
+def _meta(folder, **meta) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "meta.json").write_text(json.dumps(meta))
+
+
+def test_the_final_part_is_the_final_evaluations() -> None:
+    assert FINAL_PART == EVAL_PART == "test"
+
+
+def test_a_run_is_on_test_iff_it_or_its_source_run_is_a_final_run(tmp_path) -> None:
+    runs = tmp_path / "experiments" / "runs"
+    _meta(runs / "final-b2-s0", eval="test")
+    _meta(runs / "b2-001", eval="dev")
+    _meta(runs / "final-r-band", policy="BAND_SKIP", source_run="final-b2-s0", eval="test")
+    _meta(runs / "final-r-x", policy="BAND_SKIP", source_run="final-b2-s0")  # source says test
+    _meta(runs / "r-band-002", policy="BAND_SKIP", source_run="b2-001", eval="dev")
+    _meta(runs / "r-old", policy="BAND_SKIP", source_run="b2-001")
+    (runs / "r-toy").mkdir()  # no meta.json at all
+    parts = {
+        name: record_part(runs / name, runs) for name in sorted(p.name for p in runs.iterdir())
+    }
+    assert parts == {
+        "b2-001": "dev",
+        "final-b2-s0": "test",
+        "final-r-band": "test",
+        "final-r-x": "test",
+        "r-band-002": "dev",
+        "r-old": "dev",
+        "r-toy": "dev",
+    }
+
+
+def test_a_run_whose_source_is_missing_is_refused(tmp_path) -> None:
+    runs = tmp_path / "experiments" / "runs"
+    _meta(runs / "r-x", policy="BAND_SKIP", source_run="b2-gone")
+    with pytest.raises(FileNotFoundError, match="b2-gone"):
+        record_part(runs / "r-x", runs)
+
+
+CLEAN = lambda: ("abc1234", False)  # noqa: E731
+DIRTY = lambda: ("abc1234", True)  # noqa: E731
+TRACKED = lambda paths: []  # noqa: E731
+
+
+def _final_toy(tmp_path, **meta):
+    """A dev toy run, a final source run and a final replay `final-r-toy` (a copy of the dev run
+    with meta.json `meta`). Returns the dev run id, the split and the dev and test records."""
+    record = _toy_record()
+    run_id, split = _run_folder(tmp_path, record)  # a dev run (no meta.json)
+    runs = tmp_path / "experiments" / "runs"
+    shutil.copytree(runs / run_id, runs / "final-r-toy")
+    _meta(runs / "final-b2-toy", eval="test")
+    _meta(runs / "final-r-toy", source_run="final-b2-toy", eval="test", **meta)
+    # The test record is the toy table with one patient's labels changed, so the two loads give
+    # different numbers: each run must be backfilled on its own part.
+    test_record = record.copy()
+    test_record.loc[test_record["patient_id"] == "B_s1", "SepsisLabel"] = 0
+    return run_id, split, record, test_record
+
+
+def test_the_backfill_cli_loads_the_test_record_only_for_an_addendum_run(tmp_path, capsys):
+    run_id, split, record, test_record = _final_toy(tmp_path, policy="NONE", addendum="m9-2")
+    calls: list[str] = []
+
+    def load_dev():
+        calls.append("dev")
+        return record, split
+
+    def load_test():
+        calls.append("test")
+        return test_record, split
+
+    kw = {"root": tmp_path, "load": load_dev, "load_test": load_test}
+    kw |= {"git_check": CLEAN, "untracked_check": TRACKED}
+    assert main([run_id], **kw) == 0
+    assert calls == ["dev"]
+    dev_out = capsys.readouterr().out
+    assert main(["final-r-toy"], **kw) == 0
+    assert calls == ["dev", "test"]
+    test_out = capsys.readouterr().out
+    assert "final-r-toy" in test_out and dev_out.split("==", 2)[2] != test_out.split("==", 2)[2]
+    # Both in one call: each part is loaded once.
+    calls.clear()
+    assert main([run_id, "final-r-toy"], **kw) == 0
+    assert sorted(calls) == ["dev", "test"]
+
+
+def _never():
+    raise AssertionError("no record may be loaded")
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {"policy": "NONE"},  # final-r-none: a final run outside the addendum
+        {"policy": "BAND_SKIP", "addendum": "m9-3"},  # an unknown addendum
+    ],
+)
+def test_a_final_run_outside_the_addendum_is_refused(tmp_path, meta) -> None:
+    run_id, *_ = _final_toy(tmp_path, **meta)
+    kw = {"root": tmp_path, "load": _never, "load_test": _never}
+    with pytest.raises(FinalRecordRefusedError, match="addendum"):
+        main(["final-r-toy"], **kw, git_check=CLEAN, untracked_check=TRACKED)
+    with pytest.raises(FinalRecordRefusedError, match="addendum"):  # with a dev run too
+        main([run_id, "final-r-toy"], **kw, git_check=CLEAN, untracked_check=TRACKED)
+
+
+def test_a_final_source_run_itself_is_refused(tmp_path) -> None:
+    _final_toy(tmp_path, policy="NONE", addendum="m9-2")
+    runs = tmp_path / "experiments" / "runs"
+    shutil.copytree(runs / "final-r-toy", runs / "final-b2-x")
+    _meta(runs / "final-b2-x", eval="test")  # final-b2-s0's meta: eval test, no addendum
+    with pytest.raises(FinalRecordRefusedError, match="addendum"):
+        main(
+            ["final-b2-x"],
+            root=tmp_path,
+            load=_never,
+            load_test=_never,
+            git_check=CLEAN,
+            untracked_check=TRACKED,
+        )
+
+
+def test_the_test_record_needs_a_clean_tree(tmp_path) -> None:
+    _final_toy(tmp_path, policy="NONE", addendum="m9-2")
+    with pytest.raises(FinalRecordRefusedError, match="dirty"):
+        main(
+            ["final-r-toy"],
+            root=tmp_path,
+            load=_never,
+            load_test=_never,
+            git_check=DIRTY,
+            untracked_check=TRACKED,
+        )
+
+
+def test_the_test_record_needs_every_source_file_tracked(tmp_path) -> None:
+    _final_toy(tmp_path, policy="NONE", addendum="m9-2")
+    with pytest.raises(FinalRecordRefusedError, match="untracked"):
+        main(
+            ["final-r-toy"],
+            root=tmp_path,
+            load=_never,
+            load_test=_never,
+            git_check=CLEAN,
+            untracked_check=lambda paths: ["src/new.py"],
+        )
+
+
+def test_a_dev_backfill_needs_no_git_check(tmp_path) -> None:
+    run_id, split, record, _ = _final_toy(tmp_path, policy="NONE", addendum="m9-2")
+
+    def boom(*args):
+        raise AssertionError("a dev backfill must not check git")
+
+    assert (
+        main(
+            [run_id],
+            root=tmp_path,
+            load=lambda: (record, split),
+            load_test=_never,
+            git_check=boom,
+            untracked_check=boom,
+        )
+        == 0
+    )
+
+
+def test_the_addenda_with_a_test_record_are_the_replays_addenda() -> None:
+    from sepsis.replay.run_policies import ADDENDA
+
+    assert set(TEST_RECORD_ADDENDA) == set(ADDENDA) == {"m9-2"}
