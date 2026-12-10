@@ -7,6 +7,10 @@ the same rows as `view_at` + `features_at` per patient (tested), at a fraction o
 
 The record is cleaned once up front: cleaning judges each hour on its own, so it equals cleaning
 the rows <= t. Only the engine holds the record; the policy sees `Step`s.
+
+A policy may set `lookback_rows` (a positive int): its requests then reveal from that many rows
+ending at t for every panel, and the final reveal rows are checked against it (the reduction
+policies use 1, so a kept draw reveals only its own row, ADR-0012). Features keep the real panels.
 """
 
 from __future__ import annotations
@@ -37,6 +41,29 @@ class ReplayResult:
     reveal_rows: pd.DataFrame  # the final reveal-row table, checked against ADR-0006
 
 
+def reveal_panels(panels_config: Mapping[str, Any], policy: object) -> Mapping[str, Any]:
+    """The panels config the policy's requests reveal by: `panels_config`, or with every panel's
+    `lookback_rows` set to the policy's own `lookback_rows` when it has one (ADR-0012)."""
+    lookback = getattr(policy, "lookback_rows", None)
+    if lookback is None:
+        return panels_config
+    if isinstance(lookback, bool) or not isinstance(lookback, int) or lookback < 1:
+        raise ValueError(f"a policy's lookback_rows must be a positive integer, got {lookback!r}")
+    panels = {
+        name: {**spec, "lookback_rows": lookback} for name, spec in panels_config["panels"].items()
+    }
+    return {**panels_config, "panels": panels}
+
+
+def replay_codes(patient_ids: Any) -> dict[str, str]:
+    """The per-replay patient codes of one replay: code -> real id, `p000000`, `p000001`, ...
+    in sorted id order. What a policy sees instead of the real ids (which name the hospital);
+    evaluation code maps a policy's own logs back with it."""
+    return {
+        f"p{i:06d}": str(pid) for i, pid in enumerate(sorted(pd.unique(pd.Series(patient_ids))))
+    }
+
+
 def replay(
     hours: pd.DataFrame,
     *,
@@ -53,10 +80,11 @@ def replay(
     record = clean(hours, cleaning_config).sort_values(KEYS, kind="stable").reset_index(drop=True)
     # Patient ids name the hospital (A_..., B_...), so the policy sees per-replay codes instead.
     # Codes follow the sorted ids, so every table keeps its row order.
-    codes, real_ids = pd.factorize(record["patient_id"], sort=True)
-    real_of = {f"p{i:06d}": pid for i, pid in enumerate(real_ids)}
-    record = record.assign(patient_id=[f"p{i:06d}" for i in codes])
-    state = RevealState(record, panels_config)
+    real_of = replay_codes(record["patient_id"])
+    code_of = {real: code for code, real in real_of.items()}
+    record = record.assign(patient_id=record["patient_id"].map(code_of))
+    requested = reveal_panels(panels_config, policy)  # the policy's look-back, if it sets one
+    state = RevealState(record, requested)
     if getattr(policy, "needs_record", False):
         # The one record exception (AS_RECORDED, ADR-0009 amendment): the cleaned lab columns
         # under the per-replay codes, never SepsisLabel, the hospital or the real ids.
@@ -99,7 +127,7 @@ def replay(
     table = table.sort_values(KEYS, kind="stable").reset_index(drop=True)[PREDICTION_COLUMNS]
     requests = pd.concat(logs, ignore_index=True) if logs else pd.DataFrame(columns=REQUEST_COLUMNS)
     reveal_rows = state.reveal_rows()
-    validate_reveal_rows(record, reveal_rows, panels_config)
+    validate_reveal_rows(record, reveal_rows, requested)
     for frame in (table, requests, reveal_rows):  # back to the real ids for scoring
         frame["patient_id"] = frame["patient_id"].map(real_of)
     return ReplayResult(table, requests, reveal_rows)

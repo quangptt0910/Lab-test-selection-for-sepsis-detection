@@ -4,6 +4,8 @@
 /data/splits/*
 !/data/splits/split.csv
 /experiments/runs/
+/experiments/logs/
+/experiments/LOG.md.lock
 # Reference papers and the teams' submitted code: contain model files and a patient file
 /papers/
 *.parquet
@@ -25,7 +27,16 @@ uv.lock
 !.claude/skills/compare-runs/
 # Local handoff notes and their figures (kept out of the repo)
 /docs/M2_handoff.md
+/docs/M3_handoff.md
 /docs/M2_summary.json
 /docs/M3_handoff.md
 /docs/figures/
+/docs/Report_on_risk_models.md
+/docs/Report_on_risk_models.pdf
+
 /figures/
+
+# NiceGUI UI state (the demo app)
+.nicegui/
+# Local plan, not committed
+docs/plans/m9-1-edc-minimal.md

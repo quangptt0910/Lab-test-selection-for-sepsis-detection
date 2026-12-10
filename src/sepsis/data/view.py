@@ -89,24 +89,55 @@ def as_recorded_reveal_rows(hours: pd.DataFrame, delay: int) -> pd.DataFrame:
     return out
 
 
+def panel_draws(ids: Any, hours: Any, seed: int) -> np.ndarray:
+    """One uniform draw per row and panel, `(len(ids), 7)` in `PANEL_NAMES` order.
+
+    Row i is row `hours[i]` of `rng([seed, crc32(ids[i])]).random((max hour + 1, 7))`: it depends
+    only on the id, the hour and the seed, so a patient gets the same draws whichever other
+    patients, or copies of itself, are in the table.
+    """
+    ids = np.asarray(ids, dtype=object)
+    hours = np.asarray(hours)
+    if ids.shape != hours.shape or ids.ndim != 1:
+        raise ValueError("panel_draws needs one id per hour")
+    if len(hours) and (not np.issubdtype(hours.dtype, np.integer) or hours.min() < 0):
+        raise ValueError("hours must be non-negative integer row numbers")
+    draws = np.empty((len(ids), len(PANEL_NAMES)))
+    for pid, index in pd.Series(ids).groupby(ids, sort=False).indices.items():
+        rng = np.random.default_rng([seed, zlib.crc32(str(pid).encode())])
+        mine = hours[index]
+        draws[index] = rng.random((int(mine.max()) + 1, len(PANEL_NAMES)))[mine]
+    return draws
+
+
 def mask_panel_draws(
-    reveal_rows: pd.DataFrame, panels_config: Mapping[str, Any], p: float, seed: int
+    reveal_rows: pd.DataFrame,
+    panels_config: Mapping[str, Any],
+    p: float,
+    seed: int,
+    *,
+    ids: np.ndarray | None = None,
 ) -> pd.DataFrame:
     """Hide each panel draw (one patient, one row, one panel) with probability `p`, seeded.
 
     A hidden draw hides every lab of that panel at that row. Masking only hides; it never reveals
     or moves a value. For training only (ADR-0002); evaluation uses `evaluation_reveal_rows`.
+    The draws are indexed by `hour` (`panel_draws`), which equals the row position for a record
+    (rows 0 .. n - 1, as `_ordered` checks), so a copy of a record's first rows gets its draws.
+
+    The draws are keyed by `ids` (one per row of `reveal_rows`, in its order) if given, else by
+    `patient_id`: copies of one record under their own ids then share the record's mask.
     """
     if not 0.0 <= p <= 1.0:
         raise ValueError(f"lab_masking_p must be between 0 and 1, got {p!r}")
     validate_panels(dict(panels_config))
-    out = _ordered(reveal_rows, "reveal-row table").copy()
-    # One random stream per patient (seed + a stable hash of the id), so a patient gets the same
-    # mask whichever other patients are in the table (e.g. in every CV fold).
-    draws = np.empty((len(out), len(PANEL_NAMES)))
-    for pid, index in out.groupby("patient_id", sort=False).indices.items():
-        rng = np.random.default_rng([seed, zlib.crc32(str(pid).encode())])
-        draws[index] = rng.random((len(index), len(PANEL_NAMES)))
+    if ids is not None and len(ids) != len(reveal_rows):
+        raise ValueError("masking by ids needs one id per row of the reveal-row table")
+    key = reveal_rows["patient_id"].to_numpy() if ids is None else np.asarray(ids, dtype=object)
+    out = _ordered(reveal_rows.assign(_mask_key=key), "reveal-row table")
+    # One random stream per id (seed + a stable hash of the id), indexed by hour, so a patient gets
+    # the same mask whichever other patients are in the table (e.g. in every CV fold).
+    draws = panel_draws(out.pop("_mask_key").to_numpy(), out["hour"].to_numpy(), seed)
     for j, name in enumerate(PANEL_NAMES):
         columns = present(panels_config["panels"][name]["labs"], out.columns)
         if not columns:

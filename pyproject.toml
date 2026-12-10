@@ -11,10 +11,13 @@ dependencies = [
     "scikit-learn>=1.4",
     "scipy>=1.11",
     "pyyaml>=6.0",
+    "statsmodels>=0.15.0",
+    "joblib>=1.3",
 ]
 
 [project.optional-dependencies]
 signatures = ["iisignature>=0.24"]
+demo = ["nicegui>=2"]  # the bedside demo app (sepsis.demo.app); the core never imports it
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.5", "matplotlib>=3.8"]  # matplotlib: EDA plots (M0-4)

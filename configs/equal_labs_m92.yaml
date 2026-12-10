@@ -1,0 +1,18 @@
+# M9-2 addendum (docs/plans/m9-2-band-test-addendum.md): the equal-labs comparison on the test
+# parts, the success rule of docs/plans/m9-1-lab-skip.md unchanged. Run after the seven final
+# replays (configs/replay_final_*.yaml):
+#   uv run python -m sepsis.eval.equal_labs configs/equal_labs_m92.yaml
+# The backfill reads the test record for these runs (their source final-b2-s0 says eval test).
+arm: final-r-band             # BAND_SKIP two-sided, q 0.5 (configs/replay_final_band.yaml)
+keep_all: final-r-keep        # KEEP_ALL, the utility end of RANDOM's curve
+random:                       # RANDOM_DROP (configs/replay_final_rnd_*.yaml)
+  - drop_share: 0.25
+    runs: [final-r-rnd-025]
+  - drop_share: 0.5
+    runs: [final-r-rnd-s0, final-r-rnd-s1, final-r-rnd-s2]   # seeds 0, 1, 2
+  - drop_share: 0.75
+    runs: [final-r-rnd-075]
+margin_drop_share: 0.5        # margins: RANDOM's seed spread at this share
+setups: [A_to_B, B_to_A, mix_A, mix_B]
+min_setups: 2                 # provenance: project_assumption (pre-registered, M9-1 plan)
+backfill: true                # skip safety from sepsis.replay.clinical (test record)

@@ -1,3 +1,4 @@
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -126,4 +127,49 @@ def test_an_unfinished_cache_is_never_read(tmp_path: Path, hours) -> None:
     _, info = load_or_build(hours, settings(), split_fingerprint="fp", cache_dir=tmp_path)
     assert info["hit"] is False
     assert (tmp_path / train_key / "train_X.parquet").exists()
-    assert not (tmp_path / f"{train_key}.tmp").exists()
+
+
+def test_another_runs_unfinished_cache_is_left_alone(tmp_path: Path, hours) -> None:
+    # three replays started together once built the same key at once; one deleted another's
+    # half-written folder and crashed on Windows (M9-1): a writer touches only its own folder
+    ids = sorted(hours["patient_id"].unique())
+    train_key, _ = cache_keys(settings(), ids, "fp")
+    other = tmp_path / f"{train_key}.tmp"
+    other.mkdir()
+    (other / "train_X.parquet").write_text("being written by another run")
+    _, info = load_or_build(hours, settings(), split_fingerprint="fp", cache_dir=tmp_path)
+    assert (other / "train_X.parquet").read_text() == "being written by another run"
+    assert (tmp_path / train_key / "train_X.parquet").exists()
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(f"{train_key}.tmp")] == [
+        other.name
+    ]
+
+
+def test_a_cache_another_run_finished_first_is_kept(tmp_path: Path, hours, tables: Tables) -> None:
+    load_or_build(hours, settings(), split_fingerprint="fp", cache_dir=tmp_path)
+    ids = sorted(hours["patient_id"].unique())
+    _, eval_key = cache_keys(settings(), ids, "fp")
+    marker = tmp_path / eval_key / "finished_by_another_run"
+    marker.write_text("")
+    train_key, _ = cache_keys(settings(), ids, "fp")
+    shutil.rmtree(tmp_path / train_key)  # a miss: this run builds and writes both again
+    _, info = load_or_build(hours, settings(), split_fingerprint="fp", cache_dir=tmp_path)
+    assert info["hit"] is False
+    assert marker.exists()  # the finished folder was not deleted under the other run
+    again, info = load_or_build(hours, settings(), split_fingerprint="fp", cache_dir=tmp_path)
+    assert info["hit"] is True
+    pd.testing.assert_frame_equal(again.eval_X, tables.eval_X)
+
+
+def test_an_unfinished_leftover_under_the_final_name_is_refused_not_deleted(
+    tmp_path: Path, hours
+) -> None:
+    ids = sorted(hours["patient_id"].unique())
+    train_key, _ = cache_keys(settings(), ids, "fp")
+    leftover = tmp_path / train_key
+    leftover.mkdir()
+    (leftover / "train_X.parquet").write_text("half")  # no meta.json
+    with pytest.raises(RuntimeError, match="without meta.json"):
+        load_or_build(hours, settings(), split_fingerprint="fp", cache_dir=tmp_path)
+    assert (leftover / "train_X.parquet").read_text() == "half"
+    assert [p.name for p in tmp_path.iterdir() if ".tmp-" in p.name] == []

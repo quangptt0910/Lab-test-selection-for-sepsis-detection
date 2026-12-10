@@ -1,0 +1,48 @@
+# EDC screen (M9-1 Tier 3, ADR-0014 §5; plan docs/plans/m9-1-edc-minimal.md). Read by
+# sepsis.replay.edc_screen.
+#
+#   uv run python -m sepsis.replay.edc_screen configs/edc_screen.yaml [--pilot N]
+#
+# At a clinician draw of panel P at row t, EDC = the share of `samples` plausible values of P at t
+# (lab forecaster + residual bootstrap) whose alarm at t + 1 differs from skipping the draw. Per fit
+# (A_to_B, B_to_A, mix outer folds 0-4) on the training side only, over a subsample of the draws,
+# judged against `true_value` and the true next-row flip, next to BAND (-|score - threshold|) and
+# STABLE (1 - P(stable)). Needs the caches of configs/voi_draws.yaml (build_voi,
+# build_voi_features). Analysis only: no replay, no LOG row. --pilot N times N draws on one fit and
+# writes nothing.
+
+id: edc-001
+source_run: b2-001                          # the run whose refit scorers and thresholds are used
+targets_config: configs/voi_draws.yaml      # draw targets (gain_h12, score_without_t1) and rows
+stability_config: configs/stability.yaml    # STABLE's comparator: tolerances and model settings
+samples: 10              # K plausible values per draw; approved 2026-12-08 (project_assumption)
+n_per_panel: 2000        # draws per panel per fit, patients in turn; planned, resized by the pilot
+chunk_draws: 200         # draws rescored at once (memory: 16 GB machine; project_assumption)
+seed: 0                  # subsample, residual picks and forecaster seed (project_assumption)
+# One LightGBM regressor per lab of the value at t on the draw feature row, out of fold over the
+# stored folds of the training side, on rows where the lab was recorded. B2's regularised settings
+# (configs/stability.yaml `model.classifier`, from configs/b2_lightgbm.yaml), project_assumption.
+forecaster:
+  n_estimators: 100
+  learning_rate: 0.1
+  max_depth: 6
+  num_leaves: 41
+  min_child_samples: 173
+  min_child_weight: 35
+  reg_alpha: 100
+  reg_lambda: 20
+  subsample: 0.48
+  colsample_bytree: 0.59
+coverage_interval: [0.1, 0.9]   # forecaster quality: share of recorded values in the 10-90% sample interval (plan)
+toc_q: [0.05, 0.1, 0.2]         # TOC depths reported next to the AUTOC (plan, Measures)
+bootstrap:
+  reps: 200    # patient resamples, signals held fixed (as the VoI screen; project_assumption)
+  seed: 0
+  ci: 0.95     # estimate -/+ z * SE (plan: 95% CIs)
+true_value: gain_h12   # the 12 h keep gain the gate is on (ADR-0014 §5)
+min_setups: 2          # go iff EDC's AUTOC lo > 0 and EDC - BAND lo > 0 in >= 2 of 4 setups (plan)
+                       # setups: A->B, B->A, mix->A, mix->B; a mix setup passes when both hold in a
+                       # majority (>= 3 of 5) of its outer folds, as voi_screen counts mix
+                       # (fixed 2026-12-08, before any run)
+note: "M9-1 Tier 3 minimal EDC screen: does EDC rank the draws that matter above BAND's distance?"
+provenance: project_assumption

@@ -103,6 +103,38 @@ Each milestone is done only when its **check** passes and the evidence is pasted
 - `Esc Esc` or `/rewind` to undo a bad turn. Git is still the real safety net.
 - Long unattended run: set a `/goal`, e.g. "`make check` passes and the M2 leakage test exists and passes".
 
+### Kitchen roles
+
+The work is split between the owner (the user), the main session as head chef, and four agents in `.claude/agents/`. Each agent starts with a fresh context, so it is used for a real step of the flow, not for one-line fixes.
+
+| Role | Who | Does | Never |
+|---|---|---|---|
+| Owner | the user | picks what matters next, approves plans, gives each git yes | — |
+| Head chef | main session | turns the owner's pick into a plan (plan mode), dispatches the agents, runs rebuilds, screens and replays, relays results, asks before every git step | — |
+| Cook | `cook` | implements one approved plan test-first, runs the fast check, returns the diff summary and check output | git, experiments, raw data, `third_party/`, past LOG rows, changing the plan |
+| Taster | `taster` and `leakage-reviewer` | fresh-context review of the cook's diff: `taster` for spec, standards and test quality; `leakage-reviewer` for leakage, evaluation and clinical logic | editing files |
+| Forager | `forager` | researches one question from primary sources; cited notes in `docs/research/`, evidence marked apart from inference | editing code, configs or other docs |
+| Pantry | `pantry` | knows what exists (code, configs, caches, runs, LOG, reports, research); says whether an idea was tried, what it reuses and costs; judges a finished run against its plan's success signal | editing files, running experiments |
+
+Flow:
+1. The owner picks a priority.
+2. The forager gathers ideas, if needed.
+3. The pantry ranks them against what exists.
+4. The owner chooses.
+5. The head chef writes the plan, and the owner approves it.
+6. The cook builds it.
+7. The taster and the leakage-reviewer review it.
+8. The head chef sends the findings to a fresh cook (the plan, the findings and the previous cook's report) or fixes small ones itself, then asks for the commit.
+9. The head chef runs the job.
+10. The pantry evaluates the result against the plan.
+11. The head chef writes the report, and the owner decides next.
+
+Rules for every role (adapted from pstack's poteto-mode):
+- The head chef owns every agent's work: it re-reads the diff or re-runs the check before telling the owner something is done, and writes its own summary rather than forwarding a report.
+- Every claim carries its evidence or a label: measured (command shown), inferred, or guess.
+- Nobody weakens a test or check to make it pass.
+- The project rules stay stricter than pstack's: plans before multi-file changes, and a yes before every git add, commit and push.
+
 ## 6. Prompt templates
 
 **Start an issue**

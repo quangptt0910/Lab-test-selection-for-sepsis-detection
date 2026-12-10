@@ -65,7 +65,7 @@ def utility_curve(
     `labels` and `scores` hold one array per patient, rows in hour order. Normalization follows
     the official scorer: (observed - inaction) / (best - inaction) over all given patients.
     """
-    parts = [_patient_utilities(scorer, np.asarray(y, dtype=np.int8).tobytes()) for y in labels]
+    parts = [patient_utilities(scorer, np.asarray(y, dtype=np.int8).tobytes()) for y in labels]
     span = sum(best for _, best, _ in parts) - sum(inaction for inaction, _, _ in parts)
     if span == 0:
         raise ValueError("no septic patient in the set: normalized utility is undefined")
@@ -82,7 +82,7 @@ def utility_curve(
 
 
 @cache
-def _patient_utilities(scorer: ModuleType, label_bytes: bytes) -> tuple[float, float, np.ndarray]:
+def patient_utilities(scorer: ModuleType, label_bytes: bytes) -> tuple[float, float, np.ndarray]:
     """One label record's inaction utility, best utility and per-hour gain of an alarm.
 
     Every number is a call to the scorer's `compute_prediction_utility`. The gain of hour t is the
@@ -122,6 +122,13 @@ def best_threshold(curve: pd.DataFrame) -> tuple[float, float]:
     return float(row["threshold"]), float(row["utility"])
 
 
+def _check_split(split: pd.DataFrame) -> None:
+    if not split["patient_id"].is_unique:
+        raise ValueError("the split table lists a patient more than once")
+    if split.loc[split["split"] == "dev", "fold"].isna().any():
+        raise ValueError("the split table has a dev patient without a fold")
+
+
 def training_side_patients(
     split: pd.DataFrame, setup: str, outer_fold: int | None = None
 ) -> set[str]:
@@ -132,10 +139,7 @@ def training_side_patients(
     """
     if setup not in SETUPS:
         raise ValueError(f"setup must be one of {SETUPS}")
-    if not split["patient_id"].is_unique:
-        raise ValueError("the split table lists a patient more than once")
-    if split.loc[split["split"] == "dev", "fold"].isna().any():
-        raise ValueError("the split table has a dev patient without a fold")
+    _check_split(split)
     if setup != "mix":
         if outer_fold is not None:
             raise ValueError("outer_fold is only for the mix setup")
@@ -169,14 +173,56 @@ def tune_threshold(
     Raises `ThresholdLeakError` if any patient is outside the setup's training side.
     """
     allowed = training_side_patients(split, setup, outer_fold)
+    where = setup if outer_fold is None else f"{setup} (outer fold {outer_fold})"
+    return _tune_on(hours, oof_predictions, allowed, where, grid)
+
+
+def pooled_training_side(split: pd.DataFrame) -> set[str]:
+    """The pooled mix training side of the final evaluation: every dev patient of both
+    hospitals (all 5 stored folds). Test patients are never included, whatever rows `split`
+    holds."""
+    _check_split(split)
+    return set(mix_folds(split)["patient_id"])
+
+
+def tune_pooled_threshold(
+    hours: pd.DataFrame,
+    oof_predictions: pd.DataFrame,
+    split: pd.DataFrame,
+    setup: str,
+    *,
+    outer_fold: int | None = None,
+    grid: Mapping[str, float],
+) -> ThresholdResult:
+    """`tune_threshold` for the pooled mix model of the final evaluation (M8-1): one threshold
+    for both hospitals, tuned on out-of-fold scores over the 5 stored folds of all dev patients.
+
+    Same signature as `tune_threshold`, so the runner can take either. Only `setup="mix"`
+    without an outer fold; raises `ThresholdLeakError` for any patient outside the dev part.
+    """
+    if setup != "mix" or outer_fold is not None:
+        raise ValueError(
+            "the pooled threshold is for the mix setup without outer_fold; "
+            f"got setup {setup!r}, outer_fold {outer_fold!r}"
+        )
+    return _tune_on(hours, oof_predictions, pooled_training_side(split), "pooled mix", grid)
+
+
+def _tune_on(
+    hours: pd.DataFrame,
+    oof_predictions: pd.DataFrame,
+    allowed: set[str],
+    where: str,
+    grid: Mapping[str, float],
+) -> ThresholdResult:
     given = set(oof_predictions["patient_id"]) | set(hours["patient_id"])
     if not given:
         raise ValueError("no predictions to tune on")
     leaked = sorted(given - allowed)
     if leaked:
         raise ThresholdLeakError(
-            f"{len(leaked)} patients are outside the training side of {setup}"
-            f"{'' if outer_fold is None else f' (outer fold {outer_fold})'}, e.g. {leaked[:3]}; "
+            f"{len(leaked)} patients are outside the training side of {where}, "
+            f"e.g. {leaked[:3]}; "
             "the threshold is tuned on training-side out-of-fold predictions only"
         )
 

@@ -1,0 +1,35 @@
+# Draw targets for the reduction policy (M6-3, ADR-0012). Read by sepsis.labels.voi.
+# configs/voi.yaml with `decisions: draws`: one decision per clinician draw (patient, row t, panel P
+# where the cleaned record has a value of P at t, t <= n - 2), so no `decision_every_rows`.
+#
+#   uv run python -m sepsis.labels.build_voi configs/voi_draws.yaml
+#   uv run python -m sepsis.labels.build_voi_features configs/voi_draws.yaml
+#
+# The keep gain of a draw: *drop* hides only P's values at row t, *keep* shows them from t + 1, as
+# recorded; everything else (later P draws included) as recorded, unmasked (base masking refused).
+# Scored by the source run's inner (out-of-fold) models with each setup's frozen threshold.
+
+source_run: b2-001
+decisions: draws           # one decision per clinician draw (ADR-0012), not every 12 rows
+horizons: [1, 6, 12]       # rows after the decision row summed into gain_h<h>; the largest is built
+seed: 0                    # required by the config; draws have no offsets and no mask to seed
+chunk_patients: 2000       # patients per feature-building chunk (memory only; no effect on targets)
+soft_taus: [0.003, 0.01, 0.03]  # soft gains: alarms as sigmoid((score - threshold) / tau); tau is a
+                                # score-noise scale (score std ~0.07, thresholds ~0.01); project_assumption
+
+# As configs/voi.yaml (ADR-0010 §6).
+refit_check:
+  atol: 1.0e-9         # rows differing by more than this are "off"
+  max_share_off: 0.001 # at most 0.1% of a model's rows may be off
+  max_abs_diff: 0.01   # and none by more than this
+
+# Relative cost of one kept draw of each panel; λ is set per fit from the drop share (ADR-0012).
+costs:
+  LACTATE: 1
+  ABG: 1
+  CHEM: 1
+  CBC: 1
+  LFT: 1
+  COAG: 1
+  TROPONIN: 1
+provenance: project_assumption  # equal costs; price-based ratios need a cited fee schedule

@@ -18,6 +18,23 @@ from sepsis.action.policy import Step
 from sepsis.data.view import KEYS
 
 
+def drawn_panels(
+    draws: pd.DataFrame, panels_config: Mapping[str, Any]
+) -> dict[tuple[str, int], frozenset[str]]:
+    """`(patient_id, hour) -> panels` the clinicians drew there: panel P at row t iff a lab of P
+    has a value at row t. `draws`: `patient_id, hour` and the lab columns of the cleaned record.
+    Pure; also the draws of the reduction policies (`sepsis.replay.reduce`, ADR-0012)."""
+    drawn: dict[tuple[str, int], set[str]] = {}
+    for panel, spec in panels_config["panels"].items():
+        present = [lab for lab in spec["labs"] if lab in draws.columns]
+        if not present:
+            continue
+        rows = draws.loc[draws[present].notna().any(axis=1), KEYS]
+        for pid, hour in zip(rows["patient_id"], rows["hour"], strict=True):
+            drawn.setdefault((pid, int(hour)), set()).add(panel)
+    return {key: frozenset(panels) for key, panels in drawn.items()}
+
+
 class AsRecordedPolicy:
     """Requests what was drawn: panel P at row t iff a lab of P has a value at row t."""
 
@@ -25,22 +42,12 @@ class AsRecordedPolicy:
     needs_record = True
 
     def __init__(self, panels_config: Mapping[str, Any]) -> None:
-        self.panel_labs = {
-            name: list(spec["labs"]) for name, spec in panels_config["panels"].items()
-        }
+        self.panels_config = panels_config
         self._drawn: dict[tuple[str, int], frozenset[str]] | None = None
 
     def bind(self, draws: pd.DataFrame) -> None:
         """`draws`: `patient_id, hour` and the lab columns of the cleaned record."""
-        drawn: dict[tuple[str, int], set[str]] = {}
-        for panel, labs in self.panel_labs.items():
-            present = [lab for lab in labs if lab in draws.columns]
-            if not present:
-                continue
-            rows = draws.loc[draws[present].notna().any(axis=1), KEYS]
-            for pid, hour in zip(rows["patient_id"], rows["hour"], strict=True):
-                drawn.setdefault((pid, int(hour)), set()).add(panel)
-        self._drawn = {key: frozenset(panels) for key, panels in drawn.items()}
+        self._drawn = drawn_panels(draws, self.panels_config)
 
     def decide(self, step: Step) -> dict[str, frozenset[str]]:
         if self._drawn is None:

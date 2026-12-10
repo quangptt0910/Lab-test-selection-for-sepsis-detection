@@ -1,0 +1,61 @@
+# Utility vs labs per patient-day for the M9-1 lab skip policies (sepsis.eval.plane). Analysis
+# only: every number comes from experiments/LOG.md (utility columns and the note's per-setup labs).
+# Each line runs from the largest drop share (fewest labs) to KEEP_ALL (r-keep-001).
+log: experiments/LOG.md
+out: docs/experiments/figures/m91-plane.png
+title: "M9-1 lab skip policies on the utility / test-burden plane (dev, source b2-001)"
+figure:  # every key required
+  figsize: [12, 9.5]
+  dpi: 150
+  x_label: "labs per patient-day (panel requests / scored patient-days)"
+  y_label: "utility (official, normalized)"
+  legend_columns: 3
+  legend_space: 0.12  # share of the figure height kept below the subplots for legend and note
+  x_margin: 0.03      # share of the largest plotted x added on both sides of the x axis
+  note: "points: drop share 0.75, 0.5, 0.25, then KEEP_ALL; RANDOM_DROP at 0.5 = mean of 3 seeds, bar = seed range"
+series:
+  # hollow_single_runs: single-run groups drawn hollow (series that also have a seed group);
+  # filled_single_runs: single runs kept filled because they are exact (KEEP_ALL, drop share 0).
+  - name: NONE
+    color: "#7f7f7f"
+    marker: "X"
+    groups: [[r-none-001]]
+  - name: AS_RECORDED = KEEP_ALL
+    color: "#000000"
+    marker: "*"
+    size: 14
+    zorder: 5  # on top of the skip series' r-keep-001 end points (same place)
+    groups: [[r-asrec-001]]
+  - name: RANDOM_DROP (M6-3)
+    color: "#1f77b4"
+    marker: "s"
+    linestyle: "--"
+    hollow_single_runs: true
+    filled_single_runs: [r-keep-001]
+    groups: [[r-rnd-005], [r-rnd-001, r-rnd-002, r-rnd-003], [r-rnd-004], [r-keep-001]]
+  - name: REDUCE (M6-3, VoI)
+    color: "#7f7f7f"
+    marker: "x"
+    linestyle: ":"
+    hollow_single_runs: false
+    filled_single_runs: [r-keep-001]
+    groups: [[r-red-005], [r-red-001, r-red-002, r-red-003], [r-red-004], [r-keep-001]]
+  - name: BAND (two-sided)
+    color: "#ff7f0e"
+    marker: "o"
+    linestyle: "-"
+    groups: [[r-band-003], [r-band-002], [r-band-001], [r-keep-001]]
+  - name: BAND_LOW (one-sided)
+    color: "#d62728"
+    marker: "v"
+    linestyle: "-"
+    groups: [[r-band-006], [r-band-005], [r-band-004], [r-keep-001]]
+  - name: STABLE
+    color: "#2ca02c"
+    marker: "^"
+    linestyle: "-"
+    groups: [[r-stab-003], [r-stab-002], [r-stab-001], [r-keep-001]]
+  - name: STABLE_BAND (q 0.5, low band q 0.5)
+    color: "#9467bd"
+    marker: "D"
+    groups: [[r-stab-004]]

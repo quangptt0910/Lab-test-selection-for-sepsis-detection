@@ -1,0 +1,19 @@
+# M9-1 equal-labs comparison on dev (docs/experiments/m9-1-lab-skip.md section 3), reproduced by
+# the committed script of the M9-2 addendum (docs/plans/m9-2-band-test-addendum.md):
+#   uv run python -m sepsis.eval.equal_labs configs/equal_labs_m91.yaml
+# The success rule of docs/plans/m9-1-lab-skip.md: the arm beats RANDOM_DROP interpolated at its
+# labs per patient-day by more than RANDOM's q 0.5 seed spread, with detected share and critical
+# results missed no worse, in at least min_setups setups.
+arm: r-band-002               # BAND_SKIP two-sided, q 0.5 (configs/replay_band_050.yaml)
+keep_all: r-keep-001          # KEEP_ALL, the utility end of RANDOM's curve
+random:                       # RANDOM_DROP (configs/replay_red_00N.yaml)
+  - drop_share: 0.25
+    runs: [r-rnd-004]
+  - drop_share: 0.5
+    runs: [r-rnd-001, r-rnd-002, r-rnd-003]   # seeds 0, 1, 2
+  - drop_share: 0.75
+    runs: [r-rnd-005]
+margin_drop_share: 0.5        # margins: RANDOM's seed spread at this share
+setups: [A_to_B, B_to_A, mix_A, mix_B]
+min_setups: 2                 # provenance: project_assumption (pre-registered, M9-1 plan)
+backfill: true                # skip safety from sepsis.replay.clinical (dev record)

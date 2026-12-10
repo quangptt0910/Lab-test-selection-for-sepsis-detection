@@ -18,6 +18,10 @@ Domain vocabulary: @CONTEXT.md · Decisions: `docs/adr/` · How we work: `docs/W
 - Experiments: use the `run-experiment` skill, not ad-hoc scripts. It calls
   `uv run python -m sepsis.eval.run_experiment configs/<name>.yaml` (ADR-0008).
 - Replay the baseline policies on a finished run: `uv run python -m sepsis.replay.run_policies configs/replay_b2.yaml` (M5 check built in; ADR-0009).
+- Build the VoI training targets: `uv run python -m sepsis.labels.build_voi configs/voi.yaml` (out-of-fold, training side only; ADR-0010).
+- VoI policy: `uv run python -m sepsis.labels.build_voi_features configs/voi.yaml` (model inputs), then `uv run python -m sepsis.replay.run_policies configs/replay_voi.yaml` (fits per fold, replays, logs; ADR-0011).
+- Screen the VoI models without replay: `uv run python -m sepsis.replay.voi_screen configs/voi_screen.yaml` (TOC/AUTOC with patient-bootstrap CIs, cross-panel check; no LOG row).
+- Bedside demo (presentation only, no LOG row): `uv run python -m sepsis.demo.export configs/demo.yaml` (precomputed replays into `data/demo/<name>/`), then `uv sync --extra demo` and `uv run --extra demo python -m sepsis.demo.app data/demo/<name>` (http://localhost:8080; reads only that folder).
 - Keep or drop a change: the `compare-runs` skill (`uv run python -m sepsis.eval.compare --reference <ids> --candidate <ids>`), over seed repeats. Numbers in experiment reports come from its output.
 
 ## Layout
@@ -58,6 +62,7 @@ Other top-level folders: `configs/`, `experiments/` (`LOG.md`, and gitignored `r
 ## Workflow
 - Any change touching more than one file starts in plan mode. Deterministic code (features, labels, rules, replay masking) is test-first.
 - After implementing: run `make check`, then have the `leakage-reviewer` subagent review the diff.
+- Roles: the main session is head chef; `cook` builds, `taster` + `leakage-reviewer` review, `forager` researches, `pantry` checks what exists and evaluates (`docs/WORKFLOW.md`, Kitchen roles).
 - When you claim a metric or a passing test, show the command and its output.
 - Every experiment appends one row to `experiments/LOG.md`. Never edit past rows.
 - When compacting, preserve: modified files, current experiment id, latest metrics, open leakage concerns.

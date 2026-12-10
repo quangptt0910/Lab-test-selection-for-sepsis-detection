@@ -1,0 +1,55 @@
+# Utility vs labs per patient-day for the M6 policies (sepsis.eval.plane). Analysis only:
+# every number comes from experiments/LOG.md (utility columns and the note's per-setup labs).
+log: experiments/LOG.md
+out: docs/experiments/figures/m6-plane.png
+title: "M6 policies on the utility / test-burden plane (dev, source b2-001)"
+figure:  # every key required
+  figsize: [12, 9.5]
+  dpi: 150
+  x_label: "labs per patient-day (panel requests / scored patient-days)"
+  y_label: "utility (official, normalized)"
+  legend_columns: 3
+  legend_space: 0.12  # share of the figure height kept below the subplots for legend and note
+  x_margin: 0.03      # share of the largest plotted x added on both sides of the x axis
+  note: "filled = mean of 3 seeds (drop share 0.5), bar = seed range; hollow = single run (REDUCE / RANDOM_DROP)"
+series:
+  # hollow_single_runs: single-run groups drawn hollow (series that also have a seed group);
+  # filled_single_runs: single runs kept filled because they are exact (KEEP_ALL, drop share 0).
+  - name: NONE
+    color: "#7f7f7f"
+    marker: "X"
+    groups: [[r-none-001]]
+  - name: AS_RECORDED = KEEP_ALL
+    color: "#000000"
+    marker: "*"
+    size: 14
+    zorder: 5  # on top of the reduction series' r-keep-001 end points (same place)
+    groups: [[r-asrec-001]]
+  - name: ALL
+    color: "#000000"
+    linestyle: ":"
+    hline: true
+    groups: [[r-all-001]]
+  - name: REDUCE (M6-3)
+    color: "#d62728"
+    marker: "o"
+    linestyle: "-"
+    hollow_single_runs: true
+    filled_single_runs: [r-keep-001]
+    groups: [[r-red-005], [r-red-001, r-red-002, r-red-003], [r-red-004], [r-keep-001]]
+  - name: RANDOM_DROP (M6-3)
+    color: "#1f77b4"
+    marker: "s"
+    linestyle: "--"
+    hollow_single_runs: true
+    filled_single_runs: [r-keep-001]
+    groups: [[r-rnd-005], [r-rnd-001, r-rnd-002, r-rnd-003], [r-rnd-004], [r-keep-001]]
+  - name: "VoI arm 006 (λ sweep: r-voi-002, r-voi-004–007)"
+    color: "#2ca02c"
+    marker: "^"
+    linestyle: "-"
+    groups: [[r-voi-004], [r-voi-007], [r-voi-006], [r-voi-005], [r-voi-002]]
+  - name: VoI first run (M6-2, λ = 0)
+    color: "#9467bd"
+    marker: "D"
+    groups: [[r-voi-001]]

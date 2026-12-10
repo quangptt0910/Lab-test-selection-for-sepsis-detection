@@ -10,18 +10,20 @@ The threshold is the run's frozen one (`<run>/<setup>/thresholds.json`), never r
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import pandas as pd
 
 from sepsis.action.policy import Policy
+from sepsis.data.clean import clean
 from sepsis.eval import run_experiment
 from sepsis.eval.refit import check_against_run, load_run, refit_plan
-from sepsis.eval.runner import plan_setup
+from sepsis.eval.runner import FoldPlan, plan_setup
 from sepsis.eval.scorer import score, score_by_hospital
 from sepsis.features.builder import with_blocks
+from sepsis.replay.clinical import SkipSafety, clinical_metrics
 from sepsis.replay.engine import ReplayResult, labs_per_patient_day, replay, request_shares
 from sepsis.risk.base import RiskModel
 
@@ -51,17 +53,22 @@ def _dev(run_dir: Path, dev: run_experiment.DevData | None) -> run_experiment.De
 
 
 def replay_models(
-    run_dir: Path, setup: str, *, dev: run_experiment.DevData | None = None
+    run_dir: Path,
+    setup: str,
+    *,
+    dev: run_experiment.DevData | None = None,
+    plans: Sequence[FoldPlan] | None = None,
 ) -> list[ReplayModel]:
     """The refit model of every fold plan of `setup`, checked against the run, with the run's
-    frozen threshold."""
+    frozen threshold. `plans` defaults to the dev plans (`plan_setup`); a final source run passes
+    its own (`sepsis.eval.final_eval.final_plans`: refit on dev, scored on test)."""
     run_dir = Path(run_dir)
     cfg, preprocessing = load_run(run_dir)
     dev = _dev(run_dir, dev)
     entries = json.loads((run_dir / setup / "thresholds.json").read_text(encoding="utf-8"))
     frozen = {_fold(e["outer_fold"]): float(e["threshold"]) for e in entries}
     models = []
-    for plan in plan_setup(dev.split, setup):
+    for plan in plan_setup(dev.split, setup) if plans is None else plans:
         fold = _fold(plan.outer_fold)
         refit = refit_plan(cfg, preprocessing, dev.tables, plan)
         check_against_run(refit, run_dir)  # raises unless it is the run's model
@@ -80,15 +87,23 @@ def replay_models(
     return models
 
 
+def _is_factory(policy: object) -> bool:
+    """A policy has `decide`; anything else callable is a factory of policies."""
+    return callable(policy) and not hasattr(policy, "decide")
+
+
 def replay_setup(
     run_dir: Path,
     setup: str,
-    policy: Policy,
+    policy: Policy | Callable[[ReplayModel], Policy],
     *,
     dev: run_experiment.DevData | None = None,
     models: Sequence[ReplayModel] | None = None,
 ) -> ReplayResult:
     """Replay every scored patient of `setup` under `policy`, each with its own fold's model.
+
+    `policy` is one policy for every fold, or a factory called with each fold's `ReplayModel`
+    that returns a fresh policy for that fold (the VoI policy has one fit per fold, M6-2).
 
     `models` (from `replay_models`) skips the refit, so several policies share one set of models.
     """
@@ -106,7 +121,7 @@ def replay_setup(
                 hours,
                 model=item.model,
                 threshold=item.threshold,
-                policy=policy,
+                policy=policy(item) if _is_factory(policy) else policy,
                 features_config=features,
                 feature_columns=dev.tables.feature_columns,
                 panels_config=settings.panels,
@@ -137,23 +152,46 @@ def by_hospital(result: ReplayResult, split: pd.DataFrame) -> dict[str, ReplayRe
     return out
 
 
-def _metrics(scores: object, part: ReplayResult) -> dict[str, float | None]:
+def _metrics(
+    scores: object,
+    part: ReplayResult,
+    record: pd.DataFrame,
+    dev: run_experiment.DevData,
+    safety: SkipSafety | None = None,
+) -> dict[str, float | None]:
+    """Official scores, test burden, and the clinical metrics (lead time, onset agreement, and
+    with `safety` the skip safety of a reduction policy)."""
     return {
         **asdict(scores),  # type: ignore[call-overload]
         "labs_per_patient_day": labs_per_patient_day(part.requests, part.predictions),
         **request_shares(part.requests),
+        **clinical_metrics(
+            part.predictions,
+            part.requests,
+            record,
+            dev.settings.panels,
+            dev.settings.labels,
+            safety,
+        ),
     }
 
 
 def score_replay(
-    result: ReplayResult, setup: str, dev: run_experiment.DevData
+    result: ReplayResult,
+    setup: str,
+    dev: run_experiment.DevData,
+    safety: SkipSafety | None = None,
 ) -> dict[str, dict[str, float | None]]:
-    """Official scores and test burden of one setup's replay, under the runner's `scores.json`
-    keys: `A_to_B` / `B_to_A`, or `mix_A` and `mix_B` (scored apart, ADR-0004)."""
+    """Official scores, test burden and clinical metrics of one setup's replay, under the runner's
+    `scores.json` keys: `A_to_B` / `B_to_A`, or `mix_A` and `mix_B` (scored apart, ADR-0004).
+
+    The clinical metrics read the cleaned record and labels, like the scorer (evaluation only).
+    `safety` only for the reduction policies, whose requests rebuild their view (M9-1)."""
     patients = set(result.predictions["patient_id"])
     labels = dev.labels[dev.labels["patient_id"].isin(patients)]
+    record = clean(dev.hours[dev.hours["patient_id"].isin(patients)], dev.settings.cleaning)
     if setup != "mix":
-        return {setup: _metrics(score(labels, result.predictions), result)}
+        return {setup: _metrics(score(labels, result.predictions), result, record, dev, safety)}
     scores = score_by_hospital(labels, result.predictions)
     parts = by_hospital(result, dev.split)
-    return {f"mix_{h}": _metrics(scores[h], parts[h]) for h in sorted(scores)}
+    return {f"mix_{h}": _metrics(scores[h], parts[h], record, dev, safety) for h in sorted(scores)}

@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -152,17 +153,30 @@ def cache_keys(
 
 
 def _write(directory: Path, frames: Mapping[str, pd.DataFrame], extra: Mapping[str, Any]) -> None:
-    """Write to `<directory>.tmp`, then rename: a half-written cache is never read."""
-    tmp = directory.with_name(directory.name + ".tmp")
-    if tmp.exists():
-        shutil.rmtree(tmp)
-    tmp.mkdir(parents=True)
-    for name, frame in frames.items():
-        frame.to_parquet(tmp / f"{name}.parquet", index=False)
-    (tmp / "meta.json").write_text(json.dumps(extra, indent=1), encoding="utf-8")
-    if directory.exists():
-        shutil.rmtree(directory)
-    tmp.rename(directory)
+    """Write to a temporary folder of this writer only, then rename: a half-written cache is never
+    read. Runs started together may build the same key at once: none touches another's temporary
+    folder, and a finished folder (one with `meta.json`) of the same key is kept, since equal keys
+    hold equal tables."""
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=directory.name + ".tmp-", dir=directory.parent))
+    try:
+        for name, frame in frames.items():
+            frame.to_parquet(tmp / f"{name}.parquet", index=False)
+        (tmp / "meta.json").write_text(json.dumps(extra, indent=1), encoding="utf-8")
+        if (directory / "meta.json").exists():
+            return
+        try:
+            tmp.rename(directory)
+        except OSError as error:  # another writer renamed its finished folder first
+            if not (directory / "meta.json").exists():
+                # never delete under the final name: another writer may have just finished there
+                raise RuntimeError(
+                    f"{directory} exists without meta.json (an unfinished leftover?); "
+                    "remove it by hand and rerun"
+                ) from error
+    finally:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def read_cached(cache_dir: Path, info: Mapping[str, Any]) -> Tables:

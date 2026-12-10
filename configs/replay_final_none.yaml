@@ -1,0 +1,11 @@
+# M8-1 (plan docs/plans/m8-1-final-evaluation.md): NONE replayed on the primary final run, on the
+# test parts: test evidence that labs are worth ordering. Run once, from the tagged commit, after
+#   uv run python -m sepsis.eval.final_eval configs/final_eval.yaml
+#   uv run python -m sepsis.replay.run_policies configs/replay_final_none.yaml
+# final_eval: allowed only with a final source run made under the tag HEAD carries, NONE only,
+# final- ids, a clean tree (no --allow-dirty) and every config and source file tracked.
+source_run: final-b2-s0
+policies:
+  NONE: final-r-none
+final_eval: true
+note: "M8-1 NONE on the test parts"

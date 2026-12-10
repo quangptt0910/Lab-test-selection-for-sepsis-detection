@@ -1,0 +1,20 @@
+# VoI screen arm 005 (steps 1+3 of docs/research/voi-gain-target-alternatives.md): the models of
+# configs/voi_policy.yaml with model sign_split trained on gain_h12, judged like every arm on the hard gain_h12.
+#
+#   uv run python -m sepsis.replay.voi_screen configs/voi_screen_005.yaml
+
+id: voi-screen-005
+source_run: b2-001
+targets_config: configs/voi.yaml
+policy_config: configs/voi_policy.yaml
+policy_override:
+  model: sign_split
+  target: gain_h12
+true_value: gain_h12
+toc_q: [0.01, 0.02, 0.05, 0.1, 0.2, 0.5]
+bootstrap:
+  reps: 200
+  seed: 0
+  ci: 0.95
+note: "arm 005: sign_split on gain_h12; baseline voi-screen-001 (two_part on gain_h12)"
+provenance: project_assumption
