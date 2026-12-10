@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 signatures = ["iisignature>=0.24"]
+demo = ["nicegui>=2"]  # the bedside demo app (sepsis.demo.app); the core never imports it
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.5", "matplotlib>=3.8"]  # matplotlib: EDA plots (M0-4)
