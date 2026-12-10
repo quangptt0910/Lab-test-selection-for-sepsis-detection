@@ -1,0 +1,28 @@
+# NEWS reference (M8-1 slice 4, plan docs/plans/m8-1-final-evaluation.md). A partial NEWS2 rule
+# score with its alarm threshold tuned on the training side's out-of-fold scores, like B0
+# (configs/b0_rules.yaml). Dev run news-001 first (LOG row, all three setups), then final-news on
+# test with news-001 as its reference (configs/final_eval.yaml).
+# Checked by sepsis.eval.experiment_config (ADR-0008): unknown keys are refused.
+id: news-001
+hypothesis: "A partial NEWS2 (the five vitals the record has) with a tuned threshold is the bedside early-warning reference B2 is compared against"
+seed: 0                      # panel-draw masking only; nothing is fitted (ADR-0008)
+split:
+  # ADR-0004: every setup on the stored split, as in configs/b0_rules.yaml.
+  setups: [A_to_B, B_to_A, mix]
+features:
+  # component_scores (configs/features.yaml, extras) gives news_<vital> from the NEWS2 bands there
+  # (Royal College of Physicians 2017, SpO2 scale 1; external_spec), NaN when the vital is missing.
+  hand_crafted: [component_scores]
+  signatures: null
+  lab_masking_p: 0.3         # as B0 and B2; the NEWS components use vitals only, which are never masked
+target: utility_diff         # unused (nothing is fitted); kept as in B0 so only the model differs
+model:
+  type: news_score           # sepsis.risk.rules.NewsScore
+  # score = sum of news_<vital> over these components; a missing vital scores 0 (as PartialSOFA).
+  # Consciousness and supplemental O2 are not in the data, so the score is a partial NEWS2 (0-15:
+  # five components of at most 3, instead of 0-20). Second operating point: the fixed clinical
+  # trigger score >= 5 (configs/final_eval.yaml, operating_points.news_trigger), computed
+  # afterwards from the saved scores.
+  params:
+    components: [Resp, O2Sat, SBP, HR, Temp]
+note: ""

@@ -1,0 +1,15 @@
+# M9-2 addendum (plan docs/plans/m9-2-band-test-addendum.md): a second, pre-registered use of
+# the test parts (ADR-0004) for the action layer, on the primary final run final-b2-s0. Run once:
+#   uv run python -m sepsis.replay.run_policies configs/replay_final_keep.yaml
+# Allowed by the addendum guard (run_policies.check_addendum): KEEP_ALL, BAND_SKIP, RANDOM_DROP
+# only, final- ids, the plan tracked and unchanged, tag final-eval-v1 an ancestor of HEAD, a clean
+# tree (no --allow-dirty) and every config and source file tracked.
+# KEEP_ALL: the hard check (must predict exactly like final-b2-s0 on test) and the utility end of
+# RANDOM's labs/pt-day curve. Dev counterpart: r-keep-001 (configs/replay_red_001.yaml).
+source_run: final-b2-s0
+policies:
+  KEEP_ALL: final-r-keep
+final_eval: true
+addendum: m9-2
+addendum_plan: docs/plans/m9-2-band-test-addendum.md
+note: "M9-2 addendum, KEEP_ALL on the test parts"

@@ -1,0 +1,23 @@
+# M9-2 addendum (plan docs/plans/m9-2-band-test-addendum.md): a second, pre-registered use of
+# the test parts (ADR-0004) for the action layer, on the primary final run final-b2-s0. Run once:
+#   uv run python -m sepsis.replay.run_policies configs/replay_final_band.yaml
+# Allowed by the addendum guard (run_policies.check_addendum): KEEP_ALL, BAND_SKIP, RANDOM_DROP
+# only, final- ids, the plan tracked and unchanged, tag final-eval-v1 an ancestor of HEAD, a clean
+# tree (no --allow-dirty) and every config and source file tracked.
+# BAND_SKIP two-sided at q 0.5, the band of r-band-002 (configs/replay_band_050.yaml). delta per
+# fit from final-b2-s0's training-side out-of-fold scores (kind oof) by the frozen rule. For A_to_B
+# and B_to_A it must equal r-band-002's delta (band_check.json, docs/experiments/m9-1-freeze.md
+# section 3) within 1e-9, else the run stops; mix delta (one pooled fit) is recorded only.
+source_run: final-b2-s0
+policies:
+  BAND_SKIP: final-r-band
+band:
+  drop_share: 0.5            # q, the training skip share. provenance: project_assumption (grid)
+  side: both
+  frozen_delta:              # r-band-002 band_check.json, full precision
+    A_to_B: 0.04088062621393141
+    B_to_A: 0.05432448608517594
+final_eval: true
+addendum: m9-2
+addendum_plan: docs/plans/m9-2-band-test-addendum.md
+note: "M9-2 addendum, BAND_SKIP two-sided drop share 0.5 on the test parts"

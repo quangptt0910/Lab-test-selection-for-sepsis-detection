@@ -55,6 +55,15 @@ def reveal_panels(panels_config: Mapping[str, Any], policy: object) -> Mapping[s
     return {**panels_config, "panels": panels}
 
 
+def replay_codes(patient_ids: Any) -> dict[str, str]:
+    """The per-replay patient codes of one replay: code -> real id, `p000000`, `p000001`, ...
+    in sorted id order. What a policy sees instead of the real ids (which name the hospital);
+    evaluation code maps a policy's own logs back with it."""
+    return {
+        f"p{i:06d}": str(pid) for i, pid in enumerate(sorted(pd.unique(pd.Series(patient_ids))))
+    }
+
+
 def replay(
     hours: pd.DataFrame,
     *,
@@ -71,9 +80,9 @@ def replay(
     record = clean(hours, cleaning_config).sort_values(KEYS, kind="stable").reset_index(drop=True)
     # Patient ids name the hospital (A_..., B_...), so the policy sees per-replay codes instead.
     # Codes follow the sorted ids, so every table keeps its row order.
-    codes, real_ids = pd.factorize(record["patient_id"], sort=True)
-    real_of = {f"p{i:06d}": pid for i, pid in enumerate(real_ids)}
-    record = record.assign(patient_id=[f"p{i:06d}" for i in codes])
+    real_of = replay_codes(record["patient_id"])
+    code_of = {real: code for code, real in real_of.items()}
+    record = record.assign(patient_id=record["patient_id"].map(code_of))
     requested = reveal_panels(panels_config, policy)  # the policy's look-back, if it sets one
     state = RevealState(record, requested)
     if getattr(policy, "needs_record", False):

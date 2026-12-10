@@ -18,7 +18,7 @@ import pandas as pd
 
 from sepsis.risk.gbm import LightGBMRegressor
 from sepsis.risk.logistic import LogisticBaseline
-from sepsis.risk.rules import RuleScore
+from sepsis.risk.rules import NewsScore, RuleScore
 
 
 @runtime_checkable
@@ -71,6 +71,16 @@ def _rule_score(params: Mapping[str, Any], seed: int, preprocessing: Preprocessi
     return RuleScore(params["weights"])
 
 
+def _news_score(params: Mapping[str, Any], seed: int, preprocessing: Preprocessing) -> NewsScore:
+    """NEWS reference (M8-1). params: `components`, the NEWS2 vitals summed (`news_<vital>`
+    columns of the component_scores block; a vital without one is refused at fit)."""
+    _only(params, {"components"}, "news_score")
+    components = params.get("components")
+    if not components or not isinstance(components, list):
+        raise ValueError("news_score needs params.components, a list of NEWS2 vitals")
+    return NewsScore(components)
+
+
 def _logistic(
     params: Mapping[str, Any], seed: int, preprocessing: Preprocessing
 ) -> LogisticBaseline:
@@ -115,6 +125,7 @@ def _only(params: Mapping[str, Any], allowed: set[str], model_type: str) -> None
 MODELS: dict[str, Factory] = {
     "dummy": _dummy,
     "rule_score": _rule_score,  # B0
+    "news_score": _news_score,  # NEWS reference (M8-1)
     "logistic": _logistic,  # B1
     "lightgbm_regressor": _lightgbm,  # B2
 }
