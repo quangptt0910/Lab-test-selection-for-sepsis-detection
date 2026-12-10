@@ -8,7 +8,7 @@ The final system (M8-1, tag `final-eval-v1`) uses labs as the clinicians ordered
 ## 2. The frozen result
 | Policy | What it does | Verdict (dev, q 0.5) |
 |---|---|---|
-| **BAND** (two-sided) | At an hour with clinician draws, flag every drawn panel when \|score − threshold\| > δ | **Kept**: beats random skipping at equal labs in 3 of 4 setups [r-band-002] |
+| **BAND** (two-sided) | At an hour with clinician draws, flag every drawn panel when \|score − threshold\| > δ | **Kept on dev**: beats random skipping at equal labs in 3 of 4 setups [r-band-002]; not confirmed on test (M9-2: 1 of 4 setups, `docs/experiments/m9-2-band-test.md`) |
 | BAND_LOW | Flag only when threshold − score > δ (far below) | Not kept: misses more critical results than random |
 | STABLE | Flag a panel predicted to repeat its last value | Not kept: utility tie; skips the most guideline-protected draws |
 | STABLE_BAND | STABLE and outside the low band | Not kept: 1 of 4 setups |
@@ -41,7 +41,7 @@ May claim (dev, one seed):
 
 Must not claim:
 - that BAND is safe, or that a flagged lab is *not needed*. It is not needed **for the sepsis alert** only;
-- any test-set number for M9-1 (none exists; only the risk model was evaluated on test);
+- that BAND is validated on test (the M9-2 addendum did not confirm it: 1 of 4 setups; a hint must be labelled "helped on development data, not confirmed on the locked test set");
 - that BAND is part of the final evaluated system (it is not; `final-eval-v1` uses labs as recorded).
 
 ## 5. Open decisions left to the showcase/demo owner

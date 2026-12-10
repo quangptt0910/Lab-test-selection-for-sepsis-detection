@@ -11,7 +11,7 @@ every hour, per patient
      alert  = at least 3 of the last 5 hours alarmed           [secondary operating point, M8-2]
   4. alarm or alert -> alarm card                              [built, dev offline checks, M8-2]
   5. the doctor decides the next step and which labs to order
-  6. optional, experimental: on a lab order -> BAND hint       [dev only, M9-1]
+  6. optional, experimental: on a lab order -> BAND hint       [dev only; not confirmed on test, M9-2]
 ```
 
 ## 2. What the doctor sees
@@ -40,7 +40,7 @@ every hour, per patient
 | Drivers and lab card | Built, dev offline checks (M8-2) |
 | Partial bedside scores on the card | Computed, not displayed |
 | Guideline reminders | Drafted rules, not validated |
-| BAND hint | Dev only, one seed; experimental |
+| BAND hint | 3 of 4 on dev, 1 of 4 on test (M9-2): not confirmed; research feature only |
 | Next-lab suggestion | None: VoI policy failed (M6), EDC screened only (M9-1) |
 
 ## 4. Before any real use

@@ -62,7 +62,7 @@ Same numbers as `docs/report/final-report.md`. Test numbers are from the one-tim
 **Notes:** The plane shows utility against labs per patient-day per setup. The M6 check is not met: in B→A random drop scores highest, so points above AS_RECORDED there are not evidence for a useful policy.
 
 ## 7b. Lab skip review (M9-1, dev)
-- BAND: skip the draws of an hour whose risk score is far from the threshold. It beats random skipping at equal labs in 3 of 4 setups at q 0.5 (+0.012 to +0.037 utility) [r-band-002].
+- BAND: skip the draws of an hour whose risk score is far from the threshold. It beats random skipping at equal labs in 3 of 4 setups at q 0.5 (+0.012 to +0.037 utility) [r-band-002]. On the locked test (M9-2) it passes only 1 of 4: not confirmed, about as good as random skipping.
 - BAND_LOW (skip only far below) has the best utility, but misses more critical results than random. STABLE (skip a lab predicted unchanged) misses 2.5–4× fewer critical results, but skips the most guideline-protected draws.
 - No skip rule tested is safe on both measures.
 

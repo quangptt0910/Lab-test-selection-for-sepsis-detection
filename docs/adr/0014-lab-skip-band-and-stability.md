@@ -40,3 +40,4 @@ A narrower action is still useful: at each panel the clinicians ordered, say whe
 - `hours_since_<panel>` still carries the ordering pattern into the risk model. Rerunning on b2-006 is future work.
 - The guideline layer gets a measured presence (never-skip rules as a safety check), not the full M7 layer.
 - Outcome on dev (2026-12-08): BAND passes the success rule in 3 of 4 setups; BAND_LOW, STABLE and STABLE_BAND do not. EDC (screen `edc-001`) passes the §5 gate in 1 of 4 setups, so it gets no replay (`docs/experiments/m9-1-lab-skip.md` §3, §8).
+- Outcome on test (2026-12-10, M9-2 addendum): BAND passes the same rule in 1 of 4 setups (mix→B) and is not confirmed. The final system keeps AS_RECORDED; a BAND hint is a labelled research feature only (`docs/experiments/m9-2-band-test.md`).

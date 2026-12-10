@@ -6,7 +6,7 @@
 
 ICU patients who become septic need early action, but every alarm and every lab draw has a cost. We built an hourly decision-support prototype on the PhysioNet/CinC 2019 data (hospitals A and B). It has three planned parts: a **risk model** that alarms when sepsis is near, an **action model** that chooses which lab panel to order next (or WAIT), and a **guideline layer**. We validate it by **replay**: each patient record is re-run hour by hour, with labs hidden until the system requests them. We built and evaluated the first two parts. The guideline layer was not built.
 
-The risk model is LightGBM trained on the utility gain of an alarm (the 2019 rank-1 recipe), without lab count or missingness features. On the locked test parts, under the official normalized utility, it scores **0.347** [0.290, 0.400] (A→B), **0.300** [0.261, 0.337] (B→A), **0.414** [0.376, 0.455] (mix→A) and **0.383** [0.332, 0.433] (mix→B) [final-b2-s0]. It beats a SIRS + PartialSOFA rule (B0) by +0.24 to +0.36 utility, with paired 95% CIs far from 0. A learned lab policy did not beat the clinicians' own ordering at equal lab use on dev, so the final system uses labs as recorded. A later dev-only review (M9-1) found that skipping draws at hours whose risk score is far from the threshold beats random skipping in 3 of 4 setups, but no skip rule tested was safe on both critical results and guideline-protected draws. Hiding all labs costs 0.05–0.15 test utility. The weakest setup is B→A: a threshold tuned on hospital B over-alarms on hospital A.
+The risk model is LightGBM trained on the utility gain of an alarm (the 2019 rank-1 recipe), without lab count or missingness features. On the locked test parts, under the official normalized utility, it scores **0.347** [0.290, 0.400] (A→B), **0.300** [0.261, 0.337] (B→A), **0.414** [0.376, 0.455] (mix→A) and **0.383** [0.332, 0.433] (mix→B) [final-b2-s0]. It beats a SIRS + PartialSOFA rule (B0) by +0.24 to +0.36 utility, with paired 95% CIs far from 0. A learned lab policy did not beat the clinicians' own ordering at equal lab use on dev, so the final system uses labs as recorded. A later dev-only review (M9-1) found that skipping draws at hours whose risk score is far from the threshold beats random skipping in 3 of 4 setups, but no skip rule tested was safe on both critical results and guideline-protected draws. A one-time test addendum (M9-2) did not confirm BAND: it passed 1 of 4 setups. Hiding all labs costs 0.05–0.15 test utility. The weakest setup is B→A: a threshold tuned on hospital B over-alarms on hospital A.
 
 ## 1. Problem and data
 
@@ -175,6 +175,19 @@ The stability classifiers rank well on the eval side (AUROC 0.70–0.97 per pane
 
 **Reading.** The distance of the risk score from its threshold, one number per hour with no model of the lab, beats random skipping where the VoI models of M6 did not. The labs it saves are labs the risk model does not need, not labs the patient does not need: no arm is safe on both measures. BAND_LOW avoids guideline-protected draws and skips critical results; STABLE does the opposite. The never-skip rules are measured, not enforced, and were drafted for this review.
 
+### 4.6 BAND on the test parts (M9-2, one-time addendum)
+
+BAND was tested once on the locked test parts, with the success rule, runs and settings fixed in a plan committed before any test part was read (`docs/experiments/m9-2-band-test.md`, plan `docs/plans/m9-2-band-test-addendum.md`). KEEP_ALL reproduces `final-b2-s0`'s test utility exactly.
+
+| Setup | Labs/pt-day | ΔU vs RANDOM (margin) | Pass |
+|---|---|---|---|
+| A→B | 3.2 | +0.018 (0.022) | no: inside the seed spread |
+| B→A | 8.5 | −0.001 (0.011) | no: more critical results missed (+0.004, margin 0.003) |
+| mix→A | 7.0 | +0.005 (0.011) | no: inside the seed spread |
+| mix→B | 3.3 | +0.048 (0.036) | yes |
+
+**BAND is not confirmed (1 of 4).** It is never worse than random skipping on utility, and it detects more septic patients in every setup, but it is not clearly better. The gap any lab policy can win is small: on test, KEEP_ALL uses 9.4 labs per patient-day for 0.347 in A→B, and RANDOM at q 0.75 uses 2.3 for 0.305. The final system keeps AS_RECORDED; a BAND hint may be shown only as a labelled research feature.
+
 **Expected decision change (EDC), offline screen.** EDC forecasts the lab's value and counts how often a plausible value would flip the next-hour alarm. It ranks next-hour flips far better than BAND (AUTOC 0.14–0.16 against 0.03–0.05), but not the 12-hour utility gain: it passed the pre-registered gate in 1 of 4 setups (2 needed), so it was not replayed (`m9-1-lab-skip.md` §8). BAND remains the skip rule.
 
 ## 5. Final evaluation on test
@@ -318,7 +331,7 @@ SepsisAI uses the same PhysioNet data and reports AUROC 0.94–0.96. Its numbers
 2. **Transfer between hospitals is the main weakness.** Leaving a hospital out of training costs utility, and a threshold tuned on B over-alarms on A.
 3. **Labs carry signal for the risk model.** Hiding them costs 0.05–0.15 test utility.
 4. **A learned lab-ordering policy did not beat the clinicians' ordering** at equal lab use across hospitals on dev. Draw-level VoI beat random drop in one setup of four (mix→B) on dev.
-5. **The risk score itself is a better skip signal than a learned VoI** (M9-1, dev). BAND beats random skipping at equal labs in 3 of 4 setups. Utility alone is not enough to judge a skip rule: the arm with the best utility (BAND_LOW) misses more critical results than random, and the arm that misses the fewest (STABLE) skips the most guideline-protected draws.
+5. **The risk score itself is a better skip signal than a learned VoI** (M9-1, dev), **but not confirmed on test** (M9-2). BAND beats random skipping at equal labs in 3 of 4 setups on dev and in 1 of 4 on test. Utility alone is not enough to judge a skip rule: the arm with the best utility (BAND_LOW) misses more critical results than random, and the arm that misses the fewest (STABLE) skips the most guideline-protected draws.
 
 ## 9. Limitations
 
@@ -345,7 +358,7 @@ SepsisAI uses the same PhysioNet data and reports AUROC 0.94–0.96. Its numbers
   - A denser value target.
   - A per-panel λ.
 - **The guideline layer (M7)**, with guideline adherence as a metric.
-- **A skip rule safe on both measures** (M9-1): enforce the never-skip rules inside STABLE or BAND, seed repeats of BAND, and verified critical cut-offs, before any test replay.
+- **A skip rule safe on both measures** (M9-1, M9-2): a patient-centred skip target (is the next value abnormal or changed), with the never-skip rules enforced and verified critical cut-offs. The test parts are used up, so any new rule needs new data or a prospective, silent evaluation.
 - **Evaluation.**
   - Patient-bootstrap CIs on policy differences.
   - More seeds.
