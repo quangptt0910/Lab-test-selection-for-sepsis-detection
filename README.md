@@ -2,7 +2,42 @@
 
 Hourly ICU decision-support prototype: a risk model and an action model (which lab panel to order next, or WAIT), validated by replaying patient records with labs hidden until requested. A guideline layer (Surviving Sepsis Campaign rules) was planned (M7) but is not built. See `CONTEXT.md` for the vocabulary and `docs/` for decisions and workflow.
 
-Results: the final report is `docs/report/final-report.md`; the one-time test evaluation is `docs/experiments/m8-1-final-evaluation.md` (tag `final-eval-v1`).
+Results: the final report is `docs/report/final-report.md`; the one-time test evaluation is `docs/experiments/m8-1-final-evaluation.md` (tag `final-eval-v1`). A short hand-in sheet (data, install, run, method, demo screenshots) is `docs/handin/project-info.tex`.
+
+![Bedside replay demo: ward overview](docs/handin/figures/demo-ward.png)
+
+## Overview
+- **Risk model (B2):** LightGBM trained on the utility gain of an alarm (U1 − U0, the 2019 rank-1 recipe). Features at hour t use only rows ≤ t and only the labs revealed so far: `ICULOS`, raw vitals and labs (forward-filled), PartialSOFA and its 24 h change, shock index, BUN/creatinine, rolling vital min/max, `hours_since_<panel>`. An alarm fires when the score is above a threshold tuned on out-of-fold predictions with the official scorer, then frozen.
+- **Replay:** every patient is re-run hour by hour (view → features → risk → alarm → lab policy → reveal). Labs are grouped into 7 panels (LACTATE, ABG, CHEM, CBC, LFT, COAG, TROPONIN, `configs/panels.yaml`) and stay hidden until requested.
+- **Lab policies:** a value-of-information (VoI) policy that orders the panel with the largest expected utility gain, and reduction policies that keep or skip each clinician draw (REDUCE, BAND, STABLE), always compared with random skipping at equal lab use.
+- **Evaluation:** split by patient; each hospital 80% dev / 20% test. Three setups: A → B, B → A and mix (nested 5-fold CV), never merged. Utility comes only from the official scorer in `third_party/`.
+
+### Main results (locked test parts, normalized utility)
+
+| Model | A → B | B → A | mix → A | mix → B |
+|---|---|---|---|---|
+| **B2 LightGBM, labs as recorded** | **0.347** | **0.300** | **0.414** | **0.383** |
+| B2, no labs at all | 0.301 | 0.154 | 0.347 | 0.284 |
+| B0 SIRS + PartialSOFA rule | 0.030 | 0.064 | 0.055 | 0.030 |
+| Partial NEWS2 | 0.004 | 0.044 | 0.070 | 0.059 |
+
+B2 beats the rules by +0.24 to +0.36 utility (paired 95% CIs far from 0; mean AUROC 0.81). Labs are worth 0.05–0.15 utility. No learned lab policy clearly beat the clinicians' own ordering at equal lab use: BAND beat random skipping in 3 of 4 setups on dev but only 1 of 4 on test, so the final system keeps labs as recorded. Details and CIs: `docs/report/final-report.md`.
+
+## Quick start
+```bash
+git clone https://github.com/quangptt0910/Lab-test-selection-for-sepsis-detection.git
+cd Lab-test-selection-for-sepsis-detection
+uv sync --extra demo                                          # install (see Install)
+# download the data into data/ (see Data), then:
+uv run python -m sepsis.data.build_cache                      # parquet cache, a few minutes
+uv run python -m sepsis.data.make_split                       # check the committed split
+uv run python -m sepsis.eval.run_experiment configs/b2_lightgbm.yaml   # risk model b2-001, all setups
+uv run python -m sepsis.labels.build_voi configs/voi.yaml               # VoI targets (for the demo's suggestions)
+uv run python -m sepsis.labels.build_voi_features configs/voi.yaml      # VoI model inputs
+uv run python -m sepsis.demo.export configs/demo.yaml                   # precomputed replays -> data/demo/
+uv run --extra demo python -m sepsis.demo.app data/demo/b2-001-B_to_A  # http://localhost:8080
+```
+The demo app reads only the exported folder (no model, no record). Use the play button or slider to move through ICU hours, the Model / Doctors toggle to switch whose lab orders are replayed, and click a bed for the patient screen. Research prototype on recorded data, not for clinical use.
 
 ## Requirements
 - Python 3.11 or newer (3.13 works)
@@ -10,6 +45,7 @@ Results: the final report is `docs/report/final-report.md`; the one-time test ev
   - runtime: numpy, pandas, pyarrow, lightgbm, scikit-learn, scipy, pyyaml, statsmodels, joblib
   - dev: pytest, ruff, matplotlib (figures)
   - optional `signatures`: iisignature (only for the B3 baseline; needs a C++ compiler on Windows)
+  - optional `demo`: nicegui (only for the bedside demo app)
 
 ## Install
 
@@ -29,7 +65,11 @@ pip install pytest ruff matplotlib   # dev tools and figures
 `pip install -e .` is required: the code lives in `src/sepsis`, so `import sepsis` fails without it.
 
 ## Data
-Place the PhysioNet/CinC 2019 files here (they are never committed):
+Download the PhysioNet/CinC Challenge 2019 training sets A and B (open access, about 40k `.psv` files) from https://physionet.org/content/challenge-2019/1.0.0/, for example:
+```bash
+wget -r -N -c -np https://physionet.org/files/challenge-2019/1.0.0/
+```
+Place the files here (they are never committed):
 ```
 data/training_setA/training_setA/p*.psv
 data/training_setB/training_setB/p*.psv
@@ -118,6 +158,14 @@ The steps below came later. Every command that trains, replays or scores reads `
     python -m sepsis.eval.final_report configs/final_eval.yaml
     ```
     On Windows set `PYTHONIOENCODING=utf-8` first: the console's cp1252 code page cannot print "→".
+16. Bedside demo (presentation only, no LOG row). The export refits b2-001's B → A model, replays a few dev patients under the VoI policy and the doctors' orders, and writes `data/demo/<name>/` (gitignored); it needs the VoI targets and inputs of steps 7–8. The app (NiceGUI) reads only that folder:
+    ```bash
+    python -m sepsis.demo.export configs/demo.yaml
+    uv sync --extra demo
+    uv run --extra demo python -m sepsis.demo.app data/demo/b2-001-B_to_A   # http://localhost:8080
+    ```
+
+    ![Bedside replay demo: patient screen](docs/handin/figures/demo-patient.png)
 
 ## Test and lint
 Run these after every change:
