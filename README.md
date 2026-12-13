@@ -2,9 +2,11 @@
 
 Hourly ICU decision-support prototype: a risk model and an action model (which lab panel to order next, or WAIT), validated by replaying patient records with labs hidden until requested. A guideline layer (Surviving Sepsis Campaign rules) was planned (M7) but is not built. See `CONTEXT.md` for the vocabulary and `docs/` for decisions and workflow.
 
-Results: the final report is `docs/report/final-report.md`; the one-time test evaluation is `docs/experiments/m8-1-final-evaluation.md` (tag `final-eval-v1`). A short hand-in sheet (data, install, run, method, demo screenshots) is `docs/handin/project-info.tex`.
+Results: the final report is `docs/report/final-report.md`; the one-time test evaluation is `docs/experiments/m8-1-final-evaluation.md` (tag `final-eval-v1`).
 
-![Bedside replay demo: ward overview](docs/handin/figures/demo-ward.png)
+<img width="1500" height="580" alt="demo-ward" src="https://github.com/user-attachments/assets/4b914fda-e401-4c5d-bff8-812049a0a378" />
+
+
 
 ## Overview
 - **Risk model (B2):** LightGBM trained on the utility gain of an alarm (U1 − U0, the 2019 rank-1 recipe). Features at hour t use only rows ≤ t and only the labs revealed so far: `ICULOS`, raw vitals and labs (forward-filled), PartialSOFA and its 24 h change, shock index, BUN/creatinine, rolling vital min/max, `hours_since_<panel>`. An alarm fires when the score is above a threshold tuned on out-of-fold predictions with the official scorer, then frozen.
@@ -165,7 +167,8 @@ The steps below came later. Every command that trains, replays or scores reads `
     uv run --extra demo python -m sepsis.demo.app data/demo/b2-001-B_to_A   # http://localhost:8080
     ```
 
-    ![Bedside replay demo: patient screen](docs/handin/figures/demo-patient.png)
+<img width="1500" height="1620" alt="demo-patient" src="https://github.com/user-attachments/assets/d04fc866-3730-40ef-aa08-dea320d7fe45" />
+
 
 ## Test and lint
 Run these after every change:
